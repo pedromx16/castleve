@@ -202,20 +202,46 @@ class MirrorService : Service() {
         }
     }
 
-    /** A cada 3 s mostra na tela do app como está o envio. */
+    /** A cada 3 s mostra o estado do envio e encerra sozinho quando a TV desiste. */
     private fun reportLoop() {
         var last = 0L
+        val t0 = System.currentTimeMillis()
+        var everConnected = false
+        var emptySince = 0L
+        var bad = 0
         while (running) {
             try { Thread.sleep(3000) } catch (e: InterruptedException) { return }
             if (!running) return
+            val nowMs = System.currentTimeMillis()
             val now = sentBytes.get()
             val mbps = (now - last) * 8 / 3.0 / 1_000_000
             last = now
-            val head = if (clients.isEmpty()) "Esperando a TV buscar o fluxo..."
+            val n = clients.size
+            if (n > 0) { everConnected = true; emptySince = 0L } else if (emptySince == 0L) emptySince = nowMs
+            // Pergunta à TV o que ela está fazendo (PLAYING, STOPPED, ...).
+            val st = try { tv?.let { Dlna.state(it) } ?: "?" } catch (e: Exception) { "?" }
+            bad = if (everConnected && (st == "STOPPED" || st == "NO_MEDIA_PRESENT")) bad + 1 else 0
+
+            val head = if (n == 0) "Esperando a TV buscar o fluxo... (TV: $st)"
                 else String.format(java.util.Locale.US,
-                    "Enviando: imagem %d quadros, som %d, %.1f Mbps, perdas %d",
-                    vFrames.get(), aFrames.get(), mbps, dropped.get())
-            Bus.say(if (lastEvent.isEmpty()) head else head + "\n" + lastEvent)
+                    "Enviando: imagem %d quadros, som %d, %.1f Mbps, perdas %d (TV: %s)",
+                    vFrames.get(), aFrames.get(), mbps, dropped.get(), st)
+            val tail = if (lastEvent.isEmpty()) "" else "\n" + lastEvent
+
+            val why = when {
+                bad >= 2 -> "A TV parou de tocar (estado: $st). Espelhamento encerrado."
+                everConnected && n == 0 && nowMs - emptySince > 12000 ->
+                    "A TV fechou a conexão e não voltou. Espelhamento encerrado."
+                !everConnected && nowMs - t0 > 30000 ->
+                    "A TV não buscou o fluxo em 30 s. Confira se celular e TV estão no mesmo Wi-Fi e reinicie a TV."
+                else -> null
+            }
+            if (why != null) {
+                Bus.say(why + tail)
+                stopAll()
+                return
+            }
+            Bus.say(head + tail)
         }
     }
 
