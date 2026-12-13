@@ -19,7 +19,10 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.view.View
+import android.view.ViewGroup
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -64,7 +67,11 @@ class BrowserActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var bar: EditText
     private lateinit var status: TextView
-    private lateinit var sendBtn: Button
+    private lateinit var listHead: TextView
+    private lateinit var listView: ListView
+    private lateinit var adapter: ArrayAdapter<String>
+    private var shown: List<Media> = emptyList()
+    private var sink: Set<String> = emptySet()
     private val prefs by lazy { getSharedPreferences("cast", MODE_PRIVATE) }
     private val proxy = LocalProxy()
     private val media = LinkedHashMap<String, Media>()
@@ -101,13 +108,26 @@ class BrowserActivity : Activity() {
 
         status = TextView(this).apply { textSize = 12f }
         web = WebView(this)
-        sendBtn = Button(this).apply { setOnClickListener { sendClicked() } }
+        listHead = TextView(this).apply { textSize = 13f; setPadding(0, pad, 0, 0) }
+        adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val v = super.getView(position, convertView, parent) as TextView
+                v.textSize = 13f
+                v.maxLines = 3
+                return v
+            }
+        }
+        listView = ListView(this).apply {
+            adapter = this@BrowserActivity.adapter
+            setOnItemClickListener { _, _, pos, _ -> shown.getOrNull(pos)?.let { send(it) } }
+        }
 
         root.addView(row1)
         root.addView(row2)
         root.addView(status)
         root.addView(web, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(sendBtn)
+        root.addView(listHead)
+        root.addView(listView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (150 * resources.displayMetrics.density).toInt()))
         setContentView(root)
 
         setupWeb()
@@ -121,14 +141,17 @@ class BrowserActivity : Activity() {
     override fun onResume() {
         super.onResume()
         web.onResume()
+        Bus.onSay = { say(it) }
         tv = Tv.fromJson(prefs.getString("tv", null))
         say(tvText())
+        loadSink()
         ui.postDelayed(poll, 2500)
     }
 
     override fun onPause() {
         super.onPause()
         ui.removeCallbacks(poll)
+        Bus.onSay = null
         web.onPause()
     }
 
@@ -197,8 +220,33 @@ class BrowserActivity : Activity() {
 
         val desk = CheckBox(this).apply { text = "Site de computador"; isChecked = desktop }
         val ads = CheckBox(this).apply { text = "Bloquear anúncios conhecidos"; isChecked = adblock }
+        val old = CheckBox(this).apply {
+            text = "TV antiga (Samsung J4300): webm, m3u8 e mpd sempre convertidos"
+            isChecked = prefs.getBoolean("tvAntiga", true)
+        }
         box.addView(desk)
         box.addView(ads)
+        box.addView(old)
+
+        box.addView(TextView(this).apply { text = "Converter o que a TV não toca" })
+        val pcBox = EditText(this).apply {
+            hint = "PC (opcional) IP:porta, ex.: 192.168.0.10:8780"
+            setText(prefs.getString("pcAddr", ""))
+            setSingleLine()
+        }
+        val pcSpin = Spinner(this)
+        pcSpin.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Nunca converter", "Perguntar antes (recomendado)", "Sempre converter", "Converter sozinho o que a TV não toca")
+        )
+        pcSpin.setSelection(prefs.getInt("pcMode", 1).coerceIn(0, 3))
+        box.addView(pcSpin)
+        box.addView(TextView(this).apply {
+            textSize = 12f
+            text = "Sem PC, o celular converte sozinho (precisa ficar ligado no Wi-Fi). " +
+                "Com o conversor do PC aberto, digite o endereço dele abaixo para o PC fazer o trabalho."
+        })
+        box.addView(pcBox)
 
         AlertDialog.Builder(this)
             .setTitle("Ajustes")
@@ -211,11 +259,19 @@ class BrowserActivity : Activity() {
                     .putString("engine", engines[engSpin.selectedItemPosition].first)
                     .putBoolean("desktop", desk.isChecked)
                     .putBoolean("adblock", ads.isChecked)
+                    .putBoolean("tvAntiga", old.isChecked)
+                    .putString("pcAddr", pcBox.text.toString().trim())
+                    .putInt("pcMode", pcSpin.selectedItemPosition)
                     .apply()
                 loadSettings()
                 applyUserAgent()
                 applyNetwork { web.reload() }
                 say("Ajustes salvos. DNS: ${p.label}")
+                val pc = pcBox.text.toString().trim()
+                if (pc.isNotEmpty() && pcSpin.selectedItemPosition > 0) bg {
+                    say(if (Converter.ping(pc)) "Conversor no PC: ligado e respondendo."
+                        else "Conversor no PC não respondeu. PC ligado, script aberto e mesmo Wi-Fi?")
+                }
             }
             .setNeutralButton("DNS Privado do Android") { _, _ ->
                 // O Android não deixa apps ligarem o DNS Privado; abrimos as configurações de rede.
@@ -383,60 +439,193 @@ class BrowserActivity : Activity() {
     }
 
     // ---------- envio ----------
+    private fun convMode() = prefs.getInt("pcMode", 1)
+
+    private fun mimeGuess(m: Media): String? = when (m.kind) {
+        "mp4" -> "video/mp4"
+        "mov" -> "video/quicktime"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "m3u8" -> "application/vnd.apple.mpegurl"
+        "mpd" -> "application/dash+xml"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg" -> "audio/ogg"
+        "flac" -> "audio/flac"
+        "wav" -> "audio/wav"
+        else -> null
+    }
+
+    /** true = a TV diz tocar; false = não consta na lista dela; null = não dá para saber antes de tentar. */
+    private fun tvAccepts(m: Media): Boolean? {
+        // TV antiga (Samsung J4300, 2015): a lista dela às vezes inclui o que ela não toca de fato.
+        if (prefs.getBoolean("tvAntiga", true) && m.kind in setOf("webm", "mpd", "m3u8")) return false
+        val mime = mimeGuess(m) ?: return null
+        Dlna.supports(sink, mime)?.let { return it }
+        return if (m.kind == "webm" || m.kind == "mpd") false else null // sem a lista da TV: palpite
+    }
+
     private fun refreshSend() {
-        val n = synchronized(media) { media.size }
-        sendBtn.text = if (n == 0) "Enviar para a TV (nenhum vídeo detectado)" else "Enviar para a TV ($n)"
+        val list = synchronized(media) { media.values.toList() }.sortedBy { it.rank }
+        shown = list
+        adapter.clear()
+        adapter.addAll(list.map { label(it) })
+        adapter.notifyDataSetChanged()
+        listHead.text = if (list.isEmpty()) "Nenhum vídeo ainda. Abra a página e toque em play no vídeo."
+        else "Vídeos encontrados (${list.size}). Toque em um para enviar à TV:"
     }
 
     private fun label(m: Media): String {
-        if (m.kind == "youtube") return "YouTube • abre o app da TV (${m.id})"
+        if (m.kind == "youtube") return "▶ YouTube • abre o app da TV (${m.id})"
         val u = try { URL(m.url) } catch (e: Exception) { return m.url }
         val name = u.path.substringAfterLast('/').take(40)
-        return "${m.kind.uppercase()} • ${u.host} / $name${m.warn}"
+        val acc = tvAccepts(m)
+        val mode = convMode()
+        val mark = when (acc) { true -> "✓"; false -> if (mode > 0) "⟳" else "✗"; null -> "?" }
+        val tail = when (acc) {
+            false -> when (mode) {
+                0 -> " — a TV não toca este formato"
+                1 -> " — a TV não toca este formato: pergunto se converte"
+                else -> " — a TV não toca este formato: converte"
+            }
+            null -> m.warn
+            true -> ""
+        }
+        return "$mark ${m.kind.uppercase()} • ${u.host} / $name$tail"
     }
 
-    private fun sendClicked() {
-        val list = synchronized(media) { media.values.toList() }.sortedBy { it.rank }
-        when {
-            list.isEmpty() -> say("Nenhum vídeo detectado. Abra a página e toque em play no vídeo; ele aparece aqui.")
-            list.size == 1 -> send(list[0])
-            else -> AlertDialog.Builder(this)
-                .setTitle("Qual enviar?")
-                .setItems(list.map { label(it) }.toTypedArray()) { _, i -> send(list[i]) }
-                .show()
-        }
-    }
+    /** Tudo o que o envio precisa, capturado na tela antes de ir para a thread. */
+    private class Job(val t: Tv, val m: Media, val pc: String, val ref: String?, val cookie: String?, val ua: String?)
 
     private fun send(m: Media) {
         val t = tv
         if (t == null) { say("Escolha a TV primeiro (botão TV)."); return }
+        // O que o site pediu (a TV não manda isso; quem converte manda no lugar dela).
+        val job = Job(
+            t, m, (prefs.getString("pcAddr", "") ?: "").trim(),
+            web.url, CookieManager.getInstance().getCookie(m.url), web.settings.userAgentString
+        )
+        val mode = convMode()
         // Para o vídeo no celular, para não tocar nos dois lugares.
         web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(v){v.pause()})", null)
-        bg {
-            if (m.kind == "youtube") {
+        if (m.kind == "youtube") {
+            bg {
                 say("Abrindo o YouTube na TV...")
                 say(YouTubeDial.launch(t, m.id!!) + " Pode fechar o app.")
-            } else {
-                say("Enviando para ${t.name}...")
-                Dlna.play(t, m.url)
-                watch(t)
             }
+            return
+        }
+        // O DLNA aceita qualquer link no envio e só falha ao tocar; por isso decidimos antes,
+        // pela lista de formatos que a própria TV declara.
+        val accepts = tvAccepts(m)
+        val fmt = m.kind.uppercase()
+        when {
+            mode == 2 -> bg { convert(job) }
+            accepts == false -> notSupported(job, mode, "A sua TV (${t.name}) não informa suporte ao formato $fmt.")
+            m.kind in setOf("mp4", "mov", "mkv", "video") && mode != 0 -> bg {
+                // O tipo (mp4/mkv) passa na lista da TV, mas o que está dentro pode não passar.
+                say("Verificando o que há dentro do vídeo...")
+                val hd = HashMap<String, String>()
+                job.ref?.let { hd["Referer"] = it }
+                job.cookie?.let { hd["Cookie"] = it }
+                job.ua?.let { hd["User-Agent"] = it }
+                val why = MediaProbe.problem(m.url, hd)
+                if (why != null) ui.post { notSupported(job, mode, why) } else direct(job, mode)
+            }
+            else -> bg { direct(job, mode) }
         }
     }
 
-    /** Confere por alguns segundos se a TV realmente começou; assim o erro não passa em silêncio. */
-    private fun watch(t: Tv) {
-        var s = "?"
-        repeat(5) {
-            Thread.sleep(2000)
-            s = try { Dlna.state(t) } catch (e: Exception) { "?" }
-            if (s == "PLAYING") { say("A TV está tocando. Pode fechar o app."); return }
+    /** O vídeo não serve para a TV: conforme o modo, converte, pergunta ou deixa enviar assim mesmo. */
+    private fun notSupported(job: Job, mode: Int, reason: String) {
+        when (mode) {
+            3 -> bg {
+                say("$reason Convertendo...")
+                convert(job)
+            }
+            1 -> askConvert(job, reason, true)
+            else -> AlertDialog.Builder(this)
+                .setTitle("A TV não suporta este vídeo")
+                .setMessage("$reason\n\nA conversão está desligada nos Ajustes. Enviar assim mesmo?")
+                .setPositiveButton("Enviar assim mesmo") { _, _ -> bg { direct(job, 0) } }
+                .setNegativeButton("Cancelar", null)
+                .show()
         }
-        when (s) {
-            "STOPPED", "NO_MEDIA_PRESENT" ->
-                say("A TV não tocou: formato não aceito, ou o site exige cookie/Referer que a TV não envia. Tente outro item da lista.")
+    }
+
+    /** "A TV não suporta este formato. Deseja converter?" */
+    private fun askConvert(job: Job, reason: String, canSendAnyway: Boolean) {
+        val where = if (job.pc.isNotEmpty()) "A conversão será feita no PC (o conversor precisa estar aberto)."
+        else "A conversão será feita aqui no celular: ele precisa ficar ligado e no Wi-Fi até o fim do vídeo."
+        val b = AlertDialog.Builder(this)
+            .setTitle("Converter o vídeo?")
+            .setMessage("$reason\n\nDeseja converter para um formato que ela toca?\n$where")
+            .setPositiveButton("Converter") { _, _ -> bg { convert(job) } }
+            .setNegativeButton("Cancelar", null)
+        if (canSendAnyway) b.setNeutralButton("Enviar assim mesmo") { _, _ -> bg { direct(job, 0) } }
+        b.show()
+    }
+
+    /** Envia o link como está e confere se a TV tocou; se ela recusar, oferece converter conforme o modo. */
+    private fun direct(job: Job, mode: Int) {
+        say("Enviando para ${job.t.name}...")
+        Dlna.play(job.t, job.m.url)
+        val s = watch(job.t, 5)
+        val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
+        when {
+            s == "PLAYING" -> say("A TV está tocando. Pode fechar o app.")
+            refused && mode == 3 -> {
+                say("A TV não aceitou este vídeo. Convertendo...")
+                convert(job)
+            }
+            refused && mode == 1 -> ui.post {
+                askConvert(job, "A TV recebeu o vídeo, mas não conseguiu tocar (formato não aceito, ou o site exige cookie/Referer).", false)
+            }
+            refused -> say("A TV não tocou: formato não aceito, ou o site exige cookie/Referer. Ative a conversão nos Ajustes.")
             else -> say("Enviado (estado da TV: $s). Pode fechar o app.")
         }
+    }
+
+    /** Sem PC configurado o celular converte sozinho (RelayService); com PC, o PC faz o trabalho pesado. */
+    private fun convert(j: Job) {
+        if (j.pc.isNotEmpty()) viaPc(j.t, j.m, j.pc, j.ref, j.cookie, j.ua) else viaPhone(j.t, j.m, j.ref, j.cookie, j.ua)
+    }
+
+    private fun viaPhone(t: Tv, m: Media, ref: String?, cookie: String?, ua: String?) {
+        if (m.kind == "mpd") throw Exception("DASH (.mpd) só dá para converter no PC. Configure o PC nos Ajustes.")
+        say("Convertendo no celular...")
+        val kind = if (m.kind == "m3u8") "hls" else "transcode"
+        try {
+            RelayService.start(this, t, m.url, kind, ref, cookie, ua)
+        } catch (e: Exception) {
+            throw Exception("O Android não deixou iniciar o serviço (deixe o app aberto até a TV tocar): ${e.message}")
+        }
+        val s = watch(t, 12)
+        if (s == "PLAYING") say("A TV está tocando (convertido no celular). Pode fechar o app; fica uma notificação com 'Parar'.")
+    }
+
+    /** O PC baixa, converte para H.264+AAC em MPEG-TS e serve; a TV toca esse endereço. */
+    private fun viaPc(t: Tv, m: Media, pc: String, ref: String?, cookie: String?, ua: String?) {
+        say("Pedindo ao PC para converter...")
+        val stream = Converter.prepare(pc, m.url, ref, cookie, ua)
+        Dlna.play(t, stream, "video/mp2t", "00")
+        val s = watch(t, 8)
+        say(
+            if (s == "PLAYING") "A TV está tocando (convertido no PC). Pode fechar o app, mas deixe o PC ligado com o conversor aberto."
+            else "Enviado pelo PC (estado da TV: $s). Se não tocar, veja a janela do conversor no PC."
+        )
+    }
+
+    /** Confere por alguns segundos se a TV realmente começou. Devolve o último estado (ou PLAYING). */
+    private fun watch(t: Tv, tries: Int): String {
+        var s = "?"
+        repeat(tries) {
+            Thread.sleep(2000)
+            s = try { Dlna.state(t) } catch (e: Exception) { "?" }
+            if (s == "PLAYING") return s
+        }
+        return s
     }
 
     // ---------- TV ----------
@@ -460,6 +649,28 @@ class BrowserActivity : Activity() {
         tv = t
         prefs.edit().putString("tv", t.toJson()).apply()
         say(tvText())
+        sink = emptySet()
+        ui.post { refreshSend() }
+        bg { fetchSink(t) }
+    }
+
+    /** Lê os formatos que a TV declara (guardados por TV, para não perguntar toda vez). */
+    private fun loadSink() {
+        val t = tv
+        if (t == null) { sink = emptySet(); refreshSend(); return }
+        sink = if (prefs.getString("sinkTv", "") == t.ip)
+            (prefs.getString("sink", "") ?: "").split('|').filter { it.isNotEmpty() }.toSet()
+        else emptySet()
+        refreshSend()
+        if (sink.isEmpty()) bg { fetchSink(t) }
+    }
+
+    private fun fetchSink(t: Tv) {
+        val s = Dlna.sinkMimes(t)
+        prefs.edit().putString("sinkTv", t.ip).putString("sink", s.joinToString("|")).apply()
+        sink = s
+        ui.post { refreshSend() }
+        say(tvText() + if (s.isEmpty()) " — não consegui ler os formatos dela." else " — aceita ${s.size} formatos.")
     }
 
     private fun tvText() = tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida."

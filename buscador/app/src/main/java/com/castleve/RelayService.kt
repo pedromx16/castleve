@@ -1,0 +1,246 @@
+package com.castleve
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+
+/**
+ * Relé no celular, sem PC: segura o vídeo para a TV mesmo com o app fechado (fica uma notificação com "Parar").
+ *  - m3u8: repassa os pedaços TS da lista (HlsRelay), com os cabeçalhos do site;
+ *  - outros formatos: converte para H.264 + AAC com os codificadores do celular (Transcoder).
+ * A TV busca http://IP-DO-CELULAR:8766/relay.ts e este serviço produz o fluxo na hora.
+ */
+class RelayService : Service() {
+    companion object {
+        const val PORT = 8766
+
+        fun start(ctx: Context, tv: Tv, url: String, kind: String, referer: String?, cookie: String?, ua: String?) {
+            val i = Intent(ctx, RelayService::class.java)
+                .putExtra("tv", tv.toJson())
+                .putExtra("url", url)
+                .putExtra("kind", kind)
+                .putExtra("ref", referer ?: "")
+                .putExtra("cookie", cookie ?: "")
+                .putExtra("ua", ua ?: "")
+            ctx.startForegroundService(i)
+        }
+    }
+
+    @Volatile private var running = false
+    @Volatile private var everConnected = false
+    @Volatile private var finished = false
+    private val gen = AtomicInteger(0)
+    private var server: ServerSocket? = null
+    private val socks = CopyOnWriteArrayList<Socket>()
+    private var tv: Tv? = null
+    private var url = ""
+    private var kind = "transcode"
+    private var headers: Map<String, String> = emptyMap()
+    private var wake: PowerManager.WakeLock? = null
+    private var wifi: WifiManager.WifiLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null || intent.action == "STOP") {
+            startFg() // exigido pelo Android mesmo para parar logo em seguida
+            stopAll()
+            return START_NOT_STICKY
+        }
+        if (running) cleanup(stopTv = false) // um novo pedido substitui o anterior
+        tv = Tv.fromJson(intent.getStringExtra("tv"))
+        url = intent.getStringExtra("url") ?: ""
+        kind = intent.getStringExtra("kind") ?: "transcode"
+        val h = LinkedHashMap<String, String>()
+        intent.getStringExtra("ref")?.takeIf { it.isNotEmpty() }?.let { h["Referer"] = it }
+        intent.getStringExtra("cookie")?.takeIf { it.isNotEmpty() }?.let { h["Cookie"] = it }
+        h["User-Agent"] = intent.getStringExtra("ua")?.takeIf { it.isNotEmpty() }
+            ?: "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+        headers = h
+        startFg()
+        running = true
+        everConnected = false
+        finished = false
+        thread {
+            try {
+                begin()
+            } catch (e: Exception) {
+                Log.e("Relay", "falhou", e)
+                Bus.say("Erro: ${e.message}")
+                stopAll()
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startFg() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("relay", "Envio para a TV", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, RelayService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE
+        )
+        @Suppress("DEPRECATION")
+        val n = Notification.Builder(this, "relay")
+            .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setContentTitle(if (kind == "hls") "Repassando o vídeo para a TV" else "Convertendo o vídeo para a TV")
+            .addAction(android.R.drawable.ic_media_pause, "Parar", stop)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(2, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(2, n)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun begin() {
+        val t = tv ?: throw Exception("TV não escolhida")
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "castleve:relay").apply { acquire(4 * 3600 * 1000L) }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "castleve:relay").apply { acquire() }
+
+        val s = ServerSocket()
+        s.reuseAddress = true
+        s.bind(InetSocketAddress(PORT))
+        server = s
+        thread { acceptLoop(s) }
+
+        val streamUrl = "http://${phoneIp()}:$PORT/relay.ts"
+        Dlna.play(t, streamUrl, "video/mp2t", "00")
+        Bus.say("A TV aceitou o fluxo. Aguarde alguns segundos.")
+        monitor(t)
+    }
+
+    /** Fecha o serviço quando a TV desiste, o vídeo termina ou ela nunca busca o fluxo. */
+    private fun monitor(t: Tv) {
+        val t0 = System.currentTimeMillis()
+        var bad = 0
+        var finishedAt = 0L
+        while (running) {
+            try { Thread.sleep(3000) } catch (e: InterruptedException) { return }
+            if (!running) return
+            val st = try { Dlna.state(t) } catch (e: Exception) { "?" }
+            val stopped = st == "STOPPED" || st == "NO_MEDIA_PRESENT"
+            bad = if (everConnected && stopped) bad + 1 else 0
+            if (finished && finishedAt == 0L) finishedAt = System.currentTimeMillis()
+            when {
+                !everConnected && System.currentTimeMillis() - t0 > 40000 -> {
+                    Bus.say("A TV não buscou o vídeo em 40 s. Confira se celular e TV estão no mesmo Wi-Fi.")
+                    stopAll(); return
+                }
+                bad >= 2 -> {
+                    Bus.say("A TV parou de tocar (estado: $st).")
+                    stopAll(); return
+                }
+                finished && System.currentTimeMillis() - finishedAt > 90000 -> {
+                    stopAll(); return
+                }
+            }
+        }
+    }
+
+    private fun acceptLoop(s: ServerSocket) {
+        while (running && !s.isClosed) {
+            try {
+                val c = s.accept()
+                socks.add(c)
+                thread { handle(c) }
+            } catch (e: Exception) {
+                break
+            }
+        }
+    }
+
+    private fun handle(c: Socket) {
+        try {
+            c.tcpNoDelay = true
+            val r = BufferedReader(InputStreamReader(c.getInputStream()))
+            val first = r.readLine() ?: return
+            while (true) { val l = r.readLine() ?: break; if (l.isEmpty()) break }
+            val head = first.startsWith("HEAD")
+            val o = c.getOutputStream()
+            o.write(
+                ("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\nCache-Control: no-cache\r\n" +
+                    "transferMode.dlna.org: Streaming\r\n" +
+                    "contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n\r\n")
+                    .toByteArray()
+            )
+            o.flush()
+            if (head) return
+
+            val my = gen.incrementAndGet() // uma nova conexão da TV substitui a anterior
+            everConnected = true
+            val alive = { running && gen.get() == my }
+            val say = { m: String -> if (alive()) Bus.say(m) }
+            try {
+                if (kind == "hls") HlsRelay(url, headers, o, alive, say).run()
+                else Transcoder(url, headers, o, alive, say).run()
+                if (alive()) {
+                    finished = true
+                    Bus.say("O vídeo foi todo enviado; a TV toca o que falta.")
+                }
+            } catch (e: Exception) {
+                if (alive()) {
+                    Log.e("Relay", "pipeline", e)
+                    Bus.say("Parou: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+        } catch (e: Exception) {
+            // a TV fechou a conexão
+        } finally {
+            socks.remove(c)
+            try { c.close() } catch (e: Exception) { }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun phoneIp(): String {
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val ip = wm.connectionInfo.ipAddress
+        if (ip == 0) throw Exception("Sem Wi-Fi")
+        return "${ip and 0xff}.${ip shr 8 and 0xff}.${ip shr 16 and 0xff}.${ip shr 24 and 0xff}"
+    }
+
+    private fun cleanup(stopTv: Boolean) {
+        val was = running
+        running = false
+        gen.incrementAndGet()
+        try { server?.close() } catch (e: Exception) { }
+        socks.forEach { try { it.close() } catch (e: Exception) { } }
+        socks.clear()
+        try { wake?.takeIf { it.isHeld }?.release() } catch (e: Exception) { }
+        try { wifi?.takeIf { it.isHeld }?.release() } catch (e: Exception) { }
+        val t = tv
+        if (was && stopTv && t != null) thread { try { Dlna.stop(t) } catch (e: Exception) { } }
+    }
+
+    private fun stopAll() {
+        cleanup(stopTv = true)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        cleanup(stopTv = false)
+        super.onDestroy()
+    }
+}

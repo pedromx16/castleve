@@ -9,6 +9,9 @@ App Android sem dependências externas, com duas funções:
 4. **Navegador com busca** (botão "Navegar e buscar vídeos"): busca na web, abre páginas, **reconhece o vídeo** que a página carrega (mp4, m3u8, webm, mpd, áudio, ou tag `<video>`), e o botão "Enviar para a TV" manda só o endereço por DLNA. Depois de enviado dá para **fechar o app**: a TV baixa sozinha. O app confere por alguns segundos se a TV começou e avisa se ela recusou.
    - **DNS** (Ajustes): Sistema, Cloudflare, Google, Quad9, AdGuard ou personalizado (IPs ou URL DoH). Usa DNS sobre HTTPS e, se falhar, UDP, e por último o DNS do Android. Funciona com um proxy local em 127.0.0.1 ligado ao WebView; só vale para a navegação dentro do app.
    - **YouTube**: o app manda o ID do vídeo por DIAL e a TV abre o app YouTube dela. Não foi testado em TV real; depende de a TV aceitar DIAL.
+   - **Conversor no PC** (opcional, pasta `conversor_pc`): quando a TV recusa o formato, o PC converte para H.264+AAC e a TV toca de lá; também manda o cookie/Referer que o site pede. Veja `conversor_pc/LEIA-ME.md`.
+   - **Conversão no próprio celular** (sem PC): se não houver PC configurado, o celular converte sozinho num serviço com notificação "Parar". HLS (.m3u8 com pedaços .ts) só é repassado como um fluxo TS, sem recodificar. Outros formatos (webm, mkv, etc.) são decodificados e recodificados em H.264+AAC pelo codificador do aparelho.
+   - **A lista mostra o que a TV aceita**: o app lê os formatos que a própria TV declara (DLNA GetProtocolInfo) e marca cada vídeo com ✓ (a TV toca), ⟳ (a TV não toca, dá para converter), ✗ ou ?. Ao tocar num vídeo que a TV não suporta, pergunta "Deseja converter?" (modo configurável em Ajustes: nunca / perguntar / sempre / automático).
    - Também: escolha do buscador, "site de computador" e bloqueio de anúncios conhecidos.
 
 A TV pode ser achada na rede ("Procurar TVs") ou pelo **IP** digitado ("Usar este IP").

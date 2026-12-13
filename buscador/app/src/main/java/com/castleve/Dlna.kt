@@ -14,15 +14,15 @@ import java.net.URL
 import java.net.URLDecoder
 import javax.xml.parsers.DocumentBuilderFactory
 
-data class Tv(val name: String, val ip: String, val avt: String, val rc: String = "") {
-    fun toJson(): String = JSONObject().put("name", name).put("ip", ip).put("avt", avt).put("rc", rc).toString()
+data class Tv(val name: String, val ip: String, val avt: String, val rc: String = "", val cm: String = "") {
+    fun toJson(): String = JSONObject().put("name", name).put("ip", ip).put("avt", avt).put("rc", rc).put("cm", cm).toString()
 
     companion object {
         fun fromJson(s: String?): Tv? {
             if (s == null) return null
             return try {
                 val o = JSONObject(s)
-                Tv(o.getString("name"), o.getString("ip"), o.getString("avt"), o.optString("rc", ""))
+                Tv(o.getString("name"), o.getString("ip"), o.getString("avt"), o.optString("rc", ""), o.optString("cm", ""))
             } catch (e: Exception) {
                 null
             }
@@ -37,6 +37,7 @@ object Dlna {
 
     const val AVT = "urn:schemas-upnp-org:service:AVTransport:1"
     const val RC = "urn:schemas-upnp-org:service:RenderingControl:1"
+    const val CM = "urn:schemas-upnp-org:service:ConnectionManager:1"
 
     // ---------- descoberta ----------
     fun discover(ctx: Context, ip: String? = null): List<Tv> {
@@ -84,6 +85,7 @@ object Dlna {
         val services = doc.getElementsByTagName("service")
         var avt: String? = null
         var rc = ""
+        var cm = ""
         for (i in 0 until services.length) {
             val e = services.item(i) as Element
             val type = e.getElementsByTagName("serviceType").item(0)?.textContent?.trim()
@@ -93,9 +95,12 @@ object Dlna {
             } else if (type == RC) {
                 val c = e.getElementsByTagName("controlURL").item(0)?.textContent?.trim()
                 if (c != null) rc = URL(URL(loc), c).toString()
+            } else if (type == CM) {
+                val c = e.getElementsByTagName("controlURL").item(0)?.textContent?.trim()
+                if (c != null) cm = URL(URL(loc), c).toString()
             }
         }
-        if (avt == null) null else Tv(name, URL(loc).host, avt, rc)
+        if (avt == null) null else Tv(name, URL(loc).host, avt, rc, cm)
     } catch (e: Exception) {
         null
     }
@@ -179,6 +184,42 @@ object Dlna {
         val r = soap(tv, "GetTransportInfo", ID0)
         return Regex("<CurrentTransportState>(.*?)</CurrentTransportState>")
             .find(r)?.groupValues?.get(1) ?: "?"
+    }
+
+    // ---------- formatos que a TV declara aceitar ----------
+    /**
+     * Pergunta à TV (ConnectionManager.GetProtocolInfo) quais tipos ela diz tocar, ex.:
+     * "http-get:*:video/mp4:*". Importante: o DLNA aceita QUALQUER link no envio e só falha depois,
+     * ao tocar; por isso a lista é consultada antes. Vazio = a TV não respondeu.
+     */
+    fun sinkMimes(tv: Tv): Set<String> = try {
+        val url = tv.cm.ifEmpty { tv.avt.replace("AVTransport", "ConnectionManager") }
+        val r = soap(tv, "GetProtocolInfo", "", CM, url)
+        val sink = Regex("<Sink>(.*?)</Sink>", RegexOption.DOT_MATCHES_ALL).find(r)?.groupValues?.get(1) ?: ""
+        sink.split(',').mapNotNull { e ->
+            val f = e.trim().split(':')
+            if (f.size >= 3) canon(f[2].lowercase().trim()) else null
+        }.filter { it.contains('/') && it != "*" }.toSet()
+    } catch (e: Exception) {
+        emptySet()
+    }
+
+    /** Nomes diferentes para o mesmo formato. */
+    fun canon(m: String): String = when (m) {
+        "video/x-mkv", "video/mkv" -> "video/x-matroska"
+        "video/x-m4v" -> "video/mp4"
+        "application/x-mpegurl", "audio/x-mpegurl", "application/vnd.apple.mpegurl.audio" -> "application/vnd.apple.mpegurl"
+        "audio/mp3", "audio/x-mp3" -> "audio/mpeg"
+        "video/mpeg2", "video/vnd.dlna.mpeg-tts" -> "video/mpeg"
+        "video/mp2ts" -> "video/mp2t"
+        else -> m
+    }
+
+    /** true = a TV diz tocar, false = não consta na lista dela, null = não sei (lista vazia). */
+    fun supports(sink: Set<String>, mime: String): Boolean? {
+        if (sink.isEmpty()) return null
+        val m = canon(mime.lowercase())
+        return m in sink
     }
 
     // ---------- DIDL, MIME, URL ----------
