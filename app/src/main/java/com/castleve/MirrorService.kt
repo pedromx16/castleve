@@ -52,7 +52,7 @@ object Bus {
 
 class MirrorService : Service() {
     private class Client(val sock: Socket) {
-        val q = LinkedBlockingQueue<ByteArray>(300)
+        val q = LinkedBlockingQueue<ByteArray>(600)
         @Volatile var waitKey = true // cliente só começa a receber a partir de um quadro-chave
     }
 
@@ -65,6 +65,12 @@ class MirrorService : Service() {
     private var audioOnly = false
     private var withAudio = true
     private var muteLocal = false
+    private var lowQuality = true
+    @Volatile private var lastEvent = ""
+    private val vFrames = java.util.concurrent.atomic.AtomicLong()
+    private val aFrames = java.util.concurrent.atomic.AtomicLong()
+    private val sentBytes = java.util.concurrent.atomic.AtomicLong()
+    private val dropped = java.util.concurrent.atomic.AtomicLong()
     private var savedVolume = -1
     private var server: ServerSocket? = null
     private var tv: Tv? = null
@@ -89,6 +95,7 @@ class MirrorService : Service() {
         audioOnly = intent?.getBooleanExtra("audioOnly", false) ?: false
         withAudio = intent?.getBooleanExtra("withAudio", true) ?: true
         muteLocal = intent?.getBooleanExtra("muteLocal", false) ?: false
+        lowQuality = intent?.getBooleanExtra("lowQuality", true) ?: true
         startFg()
         val code = intent?.getIntExtra("code", 0) ?: 0
         @Suppress("DEPRECATION")
@@ -153,12 +160,12 @@ class MirrorService : Service() {
             // Quadro fixo 16:9 (igual à TV). O Android encaixa a tela do celular dentro dele e
             // acompanha a rotação: com o celular deitado a imagem ocupa a TV inteira.
             val dm = resources.displayMetrics
-            val w = 1280
-            val h = 720
+            val w = if (lowQuality) 848 else 1280
+            val h = if (lowQuality) 480 else 720
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, if (lowQuality) 1_500_000 else 3_000_000)
                 setInteger(MediaFormat.KEY_FRAME_RATE, 30)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 // Tela parada não gera quadros: repete o último para a TV não travar.
@@ -178,6 +185,7 @@ class MirrorService : Service() {
         running = true
         server = ServerSocket(port)
         thread { acceptLoop() }
+        thread { reportLoop() }
         codec?.let { enc -> thread { encodeLoop(enc) } }
         if (audioOk) thread { audioLoop() }
 
@@ -191,6 +199,23 @@ class MirrorService : Service() {
                 Log.e("Mirror", "TV recusou", e)
                 Bus.say("Erro: ${e.message}")
             }
+        }
+    }
+
+    /** A cada 3 s mostra na tela do app como está o envio. */
+    private fun reportLoop() {
+        var last = 0L
+        while (running) {
+            try { Thread.sleep(3000) } catch (e: InterruptedException) { return }
+            if (!running) return
+            val now = sentBytes.get()
+            val mbps = (now - last) * 8 / 3.0 / 1_000_000
+            last = now
+            val head = if (clients.isEmpty()) "Esperando a TV buscar o fluxo..."
+                else String.format(java.util.Locale.US,
+                    "Enviando: imagem %d quadros, som %d, %.1f Mbps, perdas %d",
+                    vFrames.get(), aFrames.get(), mbps, dropped.get())
+            Bus.say(if (lastEvent.isEmpty()) head else head + "\n" + lastEvent)
         }
     }
 
@@ -226,6 +251,7 @@ class MirrorService : Service() {
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
                         if (clockShift == Long.MIN_VALUE) clockShift = System.nanoTime() / 1000 - info.presentationTimeUs
                         broadcast(mux.muxVideo(bytes, config, info.presentationTimeUs + clockShift, key), key)
+                        vFrames.incrementAndGet()
                     }
                 }
                 enc.releaseOutputBuffer(i, false)
@@ -302,7 +328,7 @@ class MirrorService : Service() {
             try {
                 while (running) {
                     val n = rec.read(pcm, 0, pcm.size)
-                    if (n > 0) { applyGain(pcm, n); broadcast(pcm.copyOf(n), true) }
+                    if (n > 0) { applyGain(pcm, n); broadcast(pcm.copyOf(n), true); aFrames.incrementAndGet() }
                 }
             } catch (e: Exception) {
                 Log.e("Mirror", "áudio parou", e)
@@ -341,6 +367,7 @@ class MirrorService : Service() {
                         buf.get(frame, 7, info.size)
                         // key=false: só quem já começou no quadro-chave do vídeo recebe áudio
                         broadcast(mux.muxAudio(frame, info.presentationTimeUs), audioOnly)
+                        aFrames.incrementAndGet()
                     }
                     enc.releaseOutputBuffer(oi, false)
                 }
@@ -376,6 +403,7 @@ class MirrorService : Service() {
             if (c.waitKey && !key) continue // quem chega agora começa num quadro-chave
             c.waitKey = false
             if (!c.q.offer(data)) { // cliente lento: descarta e ressincroniza no próximo quadro-chave
+                dropped.incrementAndGet()
                 c.q.clear()
                 c.waitKey = true
             }
@@ -391,6 +419,7 @@ class MirrorService : Service() {
     }
 
     private fun handle(s: Socket) {
+        var started = 0L
         try {
             val reader = s.getInputStream().bufferedReader()
             val first = reader.readLine()
@@ -408,6 +437,7 @@ class MirrorService : Service() {
             out.flush()
             if (first.startsWith("HEAD")) return
             Bus.say("A TV conectou no celular e está recebendo.")
+            started = System.currentTimeMillis()
             if (audioOnly) out.write(wavHeader())
             val c = Client(s)
             if (audioOnly) c.waitKey = false
@@ -418,9 +448,14 @@ class MirrorService : Service() {
             while (running) {
                 val b = c.q.poll(1, TimeUnit.SECONDS) ?: continue
                 out.write(b)
+                sentBytes.addAndGet(b.size.toLong())
             }
         } catch (e: Exception) {
-            // TV fechou a conexão
+            if (running && started > 0) {
+                val secs = (System.currentTimeMillis() - started) / 1000
+                lastEvent = "A TV fechou a conexão depois de ${secs}s (${e.javaClass.simpleName}: ${e.message}). Enviado ${sentBytes.get() / 1_000_000} MB, perdas ${dropped.get()}."
+                Bus.say(lastEvent)
+            }
         } finally {
             clients.removeAll { it.sock === s }
             try { s.close() } catch (e: Exception) { }

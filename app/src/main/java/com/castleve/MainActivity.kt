@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private var audioOnly = false
     private lateinit var audioBox: CheckBox
     private lateinit var muteBox: CheckBox
+    private lateinit var lowBox: CheckBox
     private lateinit var volLabel: TextView
     private lateinit var volBar: SeekBar
 
@@ -65,6 +66,8 @@ class MainActivity : Activity() {
         root.addView(audioBox)
         muteBox = CheckBox(this).apply { text = "Som só na TV (silencia o celular)" }
         root.addView(muteBox)
+        lowBox = CheckBox(this).apply { text = "Wi-Fi fraco (2,4 GHz): qualidade menor"; isChecked = true }
+        root.addView(lowBox)
         volLabel = TextView(this)
         volBar = SeekBar(this).apply { max = 100; progress = 100 }
         volBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -276,6 +279,7 @@ class MainActivity : Activity() {
                 .putExtra("audioOnly", audioOnly)
                 .putExtra("withAudio", audioBox.isChecked)
                 .putExtra("muteLocal", muteBox.isChecked)
+                .putExtra("lowQuality", lowBox.isChecked)
             startForegroundService(i)
             say(if (audioOnly) "Enviando o áudio... a TV deve começar a tocar em alguns segundos."
                 else "Espelhando... a TV deve mostrar a tela em alguns segundos.")
