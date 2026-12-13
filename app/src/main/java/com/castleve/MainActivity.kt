@@ -15,6 +15,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -31,6 +32,7 @@ class MainActivity : Activity() {
     private lateinit var ipBox: EditText
     private var tv: Tv? = null
     private var audioOnly = false
+    private lateinit var audioBox: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,7 +57,9 @@ class MainActivity : Activity() {
         root.addView(button("Pause") { act("Pause") { Dlna.pause(it) } })
         root.addView(button("Stop") { act("Stop") { Dlna.stop(it) } })
         root.addView(button("Estado da TV") { actSay { Dlna.state(it) } })
-        root.addView(button("Espelhar tela + áudio na TV") { startMirror(false) })
+        audioBox = CheckBox(this).apply { text = "Enviar o áudio junto com a imagem"; isChecked = true }
+        root.addView(audioBox)
+        root.addView(button("Espelhar tela na TV") { startMirror(false) })
         root.addView(button("Mandar só o áudio do celular para a TV") { startMirror(true) })
         root.addView(button("Parar espelhamento / áudio") {
             startService(Intent(this, MirrorService::class.java).setAction("STOP"))
@@ -182,7 +186,7 @@ class MainActivity : Activity() {
         if (need() == null) return
         audioOnly = onlyAudio
         // O som do celular só pode ser capturado no Android 10+ e com a permissão de áudio.
-        if (Build.VERSION.SDK_INT >= 29 &&
+        if ((onlyAudio || audioBox.isChecked) && Build.VERSION.SDK_INT >= 29 &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
@@ -219,6 +223,7 @@ class MainActivity : Activity() {
                 .putExtra("data", data)
                 .putExtra("tv", t.toJson())
                 .putExtra("audioOnly", audioOnly)
+                .putExtra("withAudio", audioBox.isChecked)
             startForegroundService(i)
             say(if (audioOnly) "Enviando o áudio... a TV deve começar a tocar em alguns segundos."
                 else "Espelhando... a TV deve mostrar a tela em alguns segundos.")

@@ -54,6 +54,7 @@ class MirrorService : Service() {
     private var recorder: AudioRecord? = null
     private var mux: TsMuxer? = null
     private var audioOnly = false
+    private var withAudio = true
     private var server: ServerSocket? = null
     private var tv: Tv? = null
     private val clients = CopyOnWriteArrayList<Client>()
@@ -75,6 +76,7 @@ class MirrorService : Service() {
         }
         if (running) return START_NOT_STICKY
         audioOnly = intent?.getBooleanExtra("audioOnly", false) ?: false
+        withAudio = intent?.getBooleanExtra("withAudio", true) ?: true
         startFg()
         val code = intent?.getIntExtra("code", 0) ?: 0
         @Suppress("DEPRECATION")
@@ -123,7 +125,7 @@ class MirrorService : Service() {
             override fun onStop() { stopAll() }
         }, Handler(Looper.getMainLooper()))
 
-        val audioOk = setupAudio(proj)
+        val audioOk = (audioOnly || withAudio) && setupAudio(proj)
         if (audioOnly && !audioOk) throw Exception("Sem captura de áudio (precisa de Android 10+ e da permissão de áudio)")
         mux = TsMuxer(hasVideo = !audioOnly, hasAudio = audioOk, startUs = System.nanoTime() / 1000)
 
@@ -183,6 +185,9 @@ class MirrorService : Service() {
         val info = MediaCodec.BufferInfo()
         val mux = mux!!
         var config: ByteArray? = null
+        // Alguns aparelhos carimbam o vídeo com outro relógio que o do áudio. Na 1a imagem medimos a
+        // diferença e passamos tudo para o relógio do sistema, para imagem e som ficarem juntos.
+        var clockShift = Long.MIN_VALUE
         try {
             while (running) {
                 val i = enc.dequeueOutputBuffer(info, 100_000)
@@ -197,7 +202,8 @@ class MirrorService : Service() {
                         config = bytes // SPS + PPS
                     } else {
                         val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        broadcast(mux.muxVideo(bytes, config, info.presentationTimeUs, key), key)
+                        if (clockShift == Long.MIN_VALUE) clockShift = System.nanoTime() / 1000 - info.presentationTimeUs
+                        broadcast(mux.muxVideo(bytes, config, info.presentationTimeUs + clockShift, key), key)
                     }
                 }
                 enc.releaseOutputBuffer(i, false)
