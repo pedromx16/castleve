@@ -32,7 +32,7 @@ class RelayService : Service() {
     companion object {
         const val PORT = 8766
 
-        fun start(ctx: Context, tv: Tv, url: String, kind: String, referer: String?, cookie: String?, ua: String?) {
+        fun start(ctx: Context, tv: Tv, url: String, kind: String, referer: String?, cookie: String?, ua: String?, mime: String = "", ext: String = "mp4") {
             val i = Intent(ctx, RelayService::class.java)
                 .putExtra("tv", tv.toJson())
                 .putExtra("url", url)
@@ -40,6 +40,8 @@ class RelayService : Service() {
                 .putExtra("ref", referer ?: "")
                 .putExtra("cookie", cookie ?: "")
                 .putExtra("ua", ua ?: "")
+                .putExtra("mime", mime)
+                .putExtra("ext", ext)
             ctx.startForegroundService(i)
         }
     }
@@ -53,6 +55,8 @@ class RelayService : Service() {
     private var tv: Tv? = null
     private var url = ""
     private var kind = "transcode"
+    private var mime = ""
+    private var ext = "mp4"
     private var headers: Map<String, String> = emptyMap()
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
@@ -69,6 +73,8 @@ class RelayService : Service() {
         tv = Tv.fromJson(intent.getStringExtra("tv"))
         url = intent.getStringExtra("url") ?: ""
         kind = intent.getStringExtra("kind") ?: "transcode"
+        mime = intent.getStringExtra("mime") ?: ""
+        ext = intent.getStringExtra("ext")?.takeIf { it.isNotEmpty() } ?: "mp4"
         val h = LinkedHashMap<String, String>()
         intent.getStringExtra("ref")?.takeIf { it.isNotEmpty() }?.let { h["Referer"] = it }
         intent.getStringExtra("cookie")?.takeIf { it.isNotEmpty() }?.let { h["Cookie"] = it }
@@ -100,7 +106,7 @@ class RelayService : Service() {
         @Suppress("DEPRECATION")
         val n = Notification.Builder(this, "relay")
             .setSmallIcon(android.R.drawable.ic_menu_share)
-            .setContentTitle(if (kind == "hls") "Repassando o vídeo para a TV" else "Convertendo o vídeo para a TV")
+            .setContentTitle(if (kind == "transcode") "Convertendo o vídeo para a TV" else "Repassando o vídeo para a TV")
             .addAction(android.R.drawable.ic_media_pause, "Parar", stop)
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
@@ -124,8 +130,18 @@ class RelayService : Service() {
         server = s
         thread { acceptLoop(s) }
 
-        val streamUrl = "http://${phoneIp()}:$PORT/relay.ts"
-        Dlna.play(t, streamUrl, "video/mp2t", "00")
+        val ip = phoneIp()
+        val mine = if (kind == "proxy") "http://$ip:$PORT/relay.$ext" else "http://$ip:$PORT/relay.ts"
+        try {
+            if (kind == "proxy") {
+                // Arquivo repassado como está, em http simples e com suporte a pedaços (op 01).
+                Dlna.play(t, mine, mime.ifEmpty { Dlna.mimeOf("x.$ext") }, "01")
+            } else {
+                Dlna.play(t, mine, "video/mp2t", "00")
+            }
+        } catch (e: Exception) {
+            throw Exception("A TV recusou o endereço do celular ($mine): ${e.message}. Celular e TV estão no mesmo Wi-Fi, sem isolamento de aparelhos no roteador?")
+        }
         Bus.say("A TV aceitou o fluxo. Aguarde alguns segundos.")
         monitor(t)
     }
@@ -175,9 +191,23 @@ class RelayService : Service() {
             c.tcpNoDelay = true
             val r = BufferedReader(InputStreamReader(c.getInputStream()))
             val first = r.readLine() ?: return
-            while (true) { val l = r.readLine() ?: break; if (l.isEmpty()) break }
+            var range: String? = null
+            while (true) {
+                val l = r.readLine() ?: break
+                if (l.isEmpty()) break
+                if (l.startsWith("Range:", ignoreCase = true)) range = l.substringAfter(':').trim()
+            }
             val head = first.startsWith("HEAD")
             val o = c.getOutputStream()
+            if (kind == "proxy") {
+                everConnected = true
+                try {
+                    Passthrough.serve(url, headers, mime, head, range, o) { running }
+                } catch (e: Exception) {
+                    if (running) Bus.say("Repasse parou: ${e.message ?: e.javaClass.simpleName}")
+                }
+                return
+            }
             o.write(
                 ("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\nCache-Control: no-cache\r\n" +
                     "transferMode.dlna.org: Streaming\r\n" +

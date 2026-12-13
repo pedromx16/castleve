@@ -570,7 +570,15 @@ class BrowserActivity : Activity() {
     /** Envia o link como está e confere se a TV tocou; se ela recusar, oferece converter conforme o modo. */
     private fun direct(job: Job, mode: Int) {
         say("Enviando para ${job.t.name}...")
-        Dlna.play(job.t, job.m.url)
+        try {
+            Dlna.play(job.t, job.m.url)
+        } catch (e: Exception) {
+            // Ex.: erro 716 da Samsung antiga: não alcança o link (https, link longo, site que exige cabeçalhos).
+            // O celular busca o arquivo e entrega à TV em http simples.
+            say("A TV recusou o link (${e.message}). Repassando em http pelo celular...")
+            passthrough(job, mode)
+            return
+        }
         val s = watch(job.t, 5)
         val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
         when {
@@ -584,6 +592,28 @@ class BrowserActivity : Activity() {
             }
             refused -> say("A TV não tocou: formato não aceito, ou o site exige cookie/Referer. Ative a conversão nos Ajustes.")
             else -> say("Enviado (estado da TV: $s). Pode fechar o app.")
+        }
+    }
+
+    /** O celular busca o arquivo original e entrega à TV por http simples, sem converter. */
+    private fun passthrough(job: Job, mode: Int) {
+        val m = job.m
+        val ext = if (m.kind in setOf("mp4", "mov", "mkv", "webm", "mp3", "m4a", "aac", "ogg", "flac", "wav")) m.kind else "mp4"
+        val mime = mimeGuess(m) ?: Dlna.mimeOf(m.url)
+        try {
+            RelayService.start(this, job.t, m.url, "proxy", job.ref, job.cookie, job.ua, mime, ext)
+        } catch (e: Exception) {
+            throw Exception("O Android não deixou iniciar o serviço (deixe o app aberto até a TV tocar): ${e.message}")
+        }
+        val s = watch(job.t, 10)
+        val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
+        when {
+            s == "PLAYING" -> say("A TV está tocando (repassado pelo celular). Pode fechar o app; fica uma notificação com 'Parar'.")
+            refused && mode == 3 -> { say("A TV não tocou. Convertendo..."); convert(job) }
+            refused && mode == 1 -> ui.post {
+                askConvert(job, "A TV recebeu o vídeo em http, mas não conseguiu tocar.", false)
+            }
+            refused -> say("A TV não tocou mesmo em http: o formato deve ser o problema. Ative a conversão nos Ajustes.")
         }
     }
 
