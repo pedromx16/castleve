@@ -102,6 +102,7 @@ class MirrorService : Service() {
             start(code, data)
         } catch (e: Exception) {
             Log.e("Mirror", "falhou ao iniciar", e)
+            Bus.say("Erro ao iniciar: ${e.javaClass.simpleName}: ${e.message}")
             stopAll()
         }
         return START_NOT_STICKY
@@ -231,6 +232,7 @@ class MirrorService : Service() {
             }
         } catch (e: Exception) {
             Log.e("Mirror", "codificador parou", e)
+            Bus.say("O vídeo parou: ${e.message}")
         }
     }
 
@@ -272,6 +274,7 @@ class MirrorService : Service() {
             true
         } catch (e: Exception) {
             Log.e("Mirror", "áudio indisponível", e)
+            Bus.say("Áudio indisponível: ${e.message}")
             try { recorder?.release() } catch (x: Exception) { }
             recorder = null
             false
@@ -404,6 +407,7 @@ class MirrorService : Service() {
             out.write(hdr.toByteArray())
             out.flush()
             if (first.startsWith("HEAD")) return
+            Bus.say("A TV conectou no celular e está recebendo.")
             if (audioOnly) out.write(wavHeader())
             val c = Client(s)
             if (audioOnly) c.waitKey = false
