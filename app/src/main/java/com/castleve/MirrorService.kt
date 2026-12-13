@@ -333,6 +333,26 @@ class MirrorService : Service() {
         }
     }
 
+    private var pcmStartUs = 0L
+    private var pcmProduced = 0L
+
+    /**
+     * Lê o som capturado SEM travar. Se o Android parar de entregar dados (acontece quando o celular
+     * está mudo ou nada toca), completa com silêncio no ritmo do relógio, para a TV nunca ficar sem áudio.
+     */
+    private fun nextPcm(rec: AudioRecord, pcm: ByteArray): Int {
+        val n = rec.read(pcm, 0, pcm.size, AudioRecord.READ_NON_BLOCKING)
+        if (n > 0) { pcmProduced += n; return n }
+        val due = (System.nanoTime() / 1000 - pcmStartUs) * RATE / 1_000_000 * 4 // bytes que já deviam existir
+        if (due - pcmProduced > 19_200) { // mais de 100 ms de atraso
+            java.util.Arrays.fill(pcm, 0)
+            pcmProduced += pcm.size
+            return pcm.size
+        }
+        try { Thread.sleep(5) } catch (e: InterruptedException) { }
+        return 0
+    }
+
     private fun applyGain(pcm: ByteArray, n: Int) {
         val g = Bus.gain
         if (g >= 0.999f) return
@@ -348,12 +368,14 @@ class MirrorService : Service() {
 
     private fun audioLoop() {
         val rec = recorder ?: return
+        pcmStartUs = System.nanoTime() / 1000
+        pcmProduced = 0L
         val pcm = ByteArray(4096) // 1024 amostras estéreo de 16 bits = 1 quadro AAC
         if (audioOnly) {
             // Só áudio: manda o som sem compactar (WAV/PCM), o formato que qualquer TV entende.
             try {
                 while (running) {
-                    val n = rec.read(pcm, 0, pcm.size)
+                    val n = nextPcm(rec, pcm)
                     if (n > 0) { applyGain(pcm, n); broadcast(pcm.copyOf(n), true); aFrames.incrementAndGet() }
                 }
             } catch (e: Exception) {
@@ -367,7 +389,7 @@ class MirrorService : Service() {
         var ptsUs = -1L
         try {
             while (running) {
-                val n = rec.read(pcm, 0, pcm.size)
+                val n = nextPcm(rec, pcm)
                 if (n <= 0) continue
                 applyGain(pcm, n)
                 val frames = n / 4
