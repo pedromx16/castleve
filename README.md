@@ -3,7 +3,8 @@
 App Android sem dependências externas, com duas funções:
 
 1. **Enviar link para a TV** (DLNA, igual ao Web Video Caster): manda só o endereço do vídeo; a TV baixa e toca sozinha, e você pode fechar o app.
-2. **Espelhar a tela do celular** na TV: captura a tela, codifica em H.264, serve em MPEG-TS pela rede local e manda o endereço para a TV. Aqui o app precisa continuar ligado (aparece uma notificação com o botão "Parar").
+2. **Espelhar a tela + áudio do celular** na TV: captura a tela e o som que o celular toca, codifica em H.264 + AAC, serve em MPEG-TS pela rede local e manda o endereço para a TV. Aqui o app precisa continuar ligado (aparece uma notificação com o botão "Parar").
+3. **Mandar só o áudio do celular para a TV** (sem imagem): mesmo caminho, sem o vídeo.
 
 A TV pode ser achada na rede ("Procurar TVs") ou pelo **IP** digitado ("Usar este IP").
 Também dá para compartilhar um link de outro app (Compartilhar > Cast Leve).
@@ -23,7 +24,9 @@ O arquivo sai em `app/build/outputs/apk/debug/app-debug.apk`.
 Copie o `app-debug.apk`, abra e permita "instalar apps desconhecidos" quando o Android pedir.
 
 ## Limites desta primeira versão
-- Espelhamento **sem áudio** (só vídeo), com atraso de alguns segundos.
+- O áudio precisa de **Android 10+** e da permissão de áudio (o app pede). Em Android 9 ou menor vai só a imagem.
+- Apps que bloqueiam a captura de som (Netflix, Disney+ e outros com DRM, algumas ligações) saem **mudos** na TV; é limite do Android.
+- Atraso de alguns segundos (a TV enche o buffer antes de tocar). Se o som sair fora de sincronia com a imagem, ajuste `AUDIO_DELAY_US` em `MirrorService.kt`.
 - Links do **YouTube** ainda não funcionam no app (precisa de um extrator); o `cast.py` do PC continua servindo para isso.
 - Links de página comum usam um WebView invisível que pega o primeiro .mp4/.m3u8 que a página pedir.
 - Se a tela girar durante o espelhamento, o tamanho do vídeo não acompanha.

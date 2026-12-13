@@ -1,9 +1,12 @@
 package com.castleve
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -27,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var linkBox: EditText
     private lateinit var ipBox: EditText
     private var tv: Tv? = null
+    private var audioOnly = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,8 +55,9 @@ class MainActivity : Activity() {
         root.addView(button("Pause") { act("Pause") { Dlna.pause(it) } })
         root.addView(button("Stop") { act("Stop") { Dlna.stop(it) } })
         root.addView(button("Estado da TV") { actSay { Dlna.state(it) } })
-        root.addView(button("Espelhar a tela do celular") { startMirror() })
-        root.addView(button("Parar espelhamento") {
+        root.addView(button("Espelhar tela + áudio na TV") { startMirror(false) })
+        root.addView(button("Mandar só o áudio do celular para a TV") { startMirror(true) })
+        root.addView(button("Parar espelhamento / áudio") {
             startService(Intent(this, MirrorService::class.java).setAction("STOP"))
         })
         setContentView(ScrollView(this).apply { addView(root) })
@@ -173,10 +178,35 @@ class MainActivity : Activity() {
     }
 
     // ---------- espelhamento ----------
-    private fun startMirror() {
+    private fun startMirror(onlyAudio: Boolean) {
         if (need() == null) return
+        audioOnly = onlyAudio
+        // O som do celular só pode ser capturado no Android 10+ e com a permissão de áudio.
+        if (Build.VERSION.SDK_INT >= 29 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+            return
+        }
+        if (Build.VERSION.SDK_INT < 29) {
+            if (onlyAudio) { say("Enviar só o áudio precisa de Android 10 ou mais novo."); return }
+            say("Android 9 ou menor não deixa capturar o som: vai só a imagem.")
+        }
+        askCapture()
+    }
+
+    private fun askCapture() {
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         startActivityForResult(mpm.createScreenCaptureIntent(), 1)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 2) return
+        val ok = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        if (!ok && audioOnly) { say("Sem a permissão de áudio não dá para mandar o som."); return }
+        if (!ok) say("Sem a permissão de áudio: vou espelhar só a imagem.")
+        askCapture()
     }
 
     @Deprecated("Deprecated in Java")
@@ -188,8 +218,10 @@ class MainActivity : Activity() {
                 .putExtra("code", resultCode)
                 .putExtra("data", data)
                 .putExtra("tv", t.toJson())
+                .putExtra("audioOnly", audioOnly)
             startForegroundService(i)
-            say("Espelhando... a TV deve mostrar a tela em alguns segundos.")
+            say(if (audioOnly) "Enviando o áudio... a TV deve começar a tocar em alguns segundos."
+                else "Espelhando... a TV deve mostrar a tela em alguns segundos.")
         }
     }
 }
