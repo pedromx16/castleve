@@ -38,33 +38,96 @@ object Passthrough {
         throw Exception("Redirecionamentos demais")
     }
 
+    private fun parseRange(r: String?): Pair<Long, Long> {
+        val m = Regex("bytes=(\\d+)-(\\d*)").find(r ?: "") ?: return Pair(0L, -1L)
+        return Pair(m.groupValues[1].toLong(), m.groupValues[2].toLongOrNull() ?: -1L)
+    }
+
+    /**
+     * Entrega o arquivo à TV. Se o site cortar a conexão no meio (comum em CDNs), reabre de onde
+     * parou com Range e continua, sem a TV perceber; antes disso a TV recebia o arquivo cortado e parava.
+     */
     fun serve(
         url: String, headers: Map<String, String>, mime: String,
         head: Boolean, range: String?, o: OutputStream, alive: () -> Boolean,
+        note: (String) -> Unit = {},
     ) {
         if (head) { answerHead(url, headers, mime, o); return }
-        val x = open(url, headers, "GET", range, 10000, 30000)
-        val code = x.responseCode
+        val (rs, re) = parseRange(range)
+        val canResume = range == null || Regex("bytes=\\d+-").containsMatchIn(range)
+        var cur = open(url, headers, "GET", range, 10000, 30000)
+        val code = cur.responseCode
         val sb = StringBuilder("HTTP/1.1 $code ${if (code == 206) "Partial Content" else if (code < 400) "OK" else "Error"}\r\n")
         fun h(name: String, v: String?) { if (!v.isNullOrEmpty()) sb.append(name).append(": ").append(v).append("\r\n") }
-        h("Content-Type", mime.ifEmpty { x.contentType })
-        h("Content-Length", x.getHeaderField("Content-Length"))
-        h("Content-Range", x.getHeaderField("Content-Range"))
-        h("Accept-Ranges", x.getHeaderField("Accept-Ranges") ?: "bytes")
+        h("Content-Type", mime.ifEmpty { cur.contentType })
+        h("Content-Length", cur.getHeaderField("Content-Length"))
+        h("Content-Range", cur.getHeaderField("Content-Range"))
+        h("Accept-Ranges", cur.getHeaderField("Accept-Ranges") ?: "bytes")
         sb.append("Connection: close\r\n").append(DLNA).append("\r\n")
         o.write(sb.toString().toByteArray())
         o.flush()
-        if (code >= 400) { x.disconnect(); return }
+        if (code >= 400) { cur.disconnect(); return }
+
+        val total = cur.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+        // posição do arquivo em que o corpo desta resposta começa
+        val base = if (code == 206) rs else 0L
+        var sent = 0L
+        var tries = 0
+        var lastNote = 0L
+        val buf = ByteArray(64 * 1024)
         try {
-            val i = x.inputStream
-            val buf = ByteArray(64 * 1024)
             while (alive()) {
-                val n = i.read(buf)
-                if (n < 0) break
-                o.write(buf, 0, n)
+                var n: Int
+                try {
+                    n = cur.inputStream.read(buf)
+                } catch (e: java.io.IOException) {
+                    n = -2
+                }
+                if (n > 0) {
+                    o.write(buf, 0, n)
+                    sent += n
+                    if (sent - lastNote >= 25L * 1024 * 1024) {
+                        lastNote = sent
+                        note("Repassando para a TV: ${sent / (1024 * 1024)} MB enviados")
+                    }
+                    continue
+                }
+                if (n == -1 && (total < 0 || sent >= total)) break // terminou de verdade
+                // A origem caiu ou encerrou antes do fim: reabre de onde parou.
+                if (!canResume || tries >= 8) {
+                    note("O site cortou a conexão aos ${sent / (1024 * 1024)} MB e não deu para retomar.")
+                    break
+                }
+                tries++
+                note("O site cortou a conexão aos ${sent / (1024 * 1024)} MB; reconectando ($tries)...")
+                try { cur.disconnect() } catch (e: Exception) { }
+                Thread.sleep(minOf(tries, 5) * 1000L)
+                val from = base + sent
+                val r = if (re >= 0) "bytes=$from-$re" else "bytes=$from-"
+                try {
+                    val y = open(url, headers, "GET", r, 10000, 30000)
+                    val c = y.responseCode
+                    if (c == 206) {
+                        cur = y
+                    } else if (c == 200) {
+                        // o site ignora Range: reenvia tudo e descartamos o que a TV já tem
+                        var skip = from
+                        val ins = y.inputStream
+                        while (skip > 0) {
+                            val k = ins.skip(skip)
+                            if (k <= 0) { if (ins.read() < 0) break else skip-- } else skip -= k
+                        }
+                        cur = y
+                    } else {
+                        y.disconnect()
+                        continue // conta como tentativa e tenta de novo
+                    }
+                } catch (e: java.io.IOException) {
+                    continue
+                }
             }
         } finally {
-            x.disconnect()
+            try { cur.disconnect() } catch (e: Exception) { }
         }
     }
 

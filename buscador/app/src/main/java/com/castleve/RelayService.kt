@@ -49,6 +49,12 @@ class RelayService : Service() {
     @Volatile private var running = false
     @Volatile private var everConnected = false
     @Volatile private var finished = false
+    @Volatile private var lastNote = ""
+
+    private fun note(m: String) {
+        lastNote = m
+        Bus.say(m)
+    }
     private val gen = AtomicInteger(0)
     private var server: ServerSocket? = null
     private val socks = CopyOnWriteArrayList<Socket>()
@@ -164,7 +170,7 @@ class RelayService : Service() {
                     stopAll(); return
                 }
                 bad >= 2 -> {
-                    Bus.say("A TV parou de tocar (estado: $st).")
+                    Bus.say("A TV parou de tocar (estado: $st)." + if (lastNote.isNotEmpty()) " Último aviso: $lastNote" else "")
                     stopAll(); return
                 }
                 finished && System.currentTimeMillis() - finishedAt > 90000 -> {
@@ -202,7 +208,7 @@ class RelayService : Service() {
             if (kind == "proxy") {
                 everConnected = true
                 try {
-                    Passthrough.serve(url, headers, mime, head, range, o) { running }
+                    Passthrough.serve(url, headers, mime, head, range, o, { running }) { note(it) }
                 } catch (e: Exception) {
                     if (running) Bus.say("Repasse parou: ${e.message ?: e.javaClass.simpleName}")
                 }
