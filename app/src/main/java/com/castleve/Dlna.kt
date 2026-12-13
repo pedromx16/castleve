@@ -14,15 +14,15 @@ import java.net.URL
 import java.net.URLDecoder
 import javax.xml.parsers.DocumentBuilderFactory
 
-data class Tv(val name: String, val ip: String, val avt: String) {
-    fun toJson(): String = JSONObject().put("name", name).put("ip", ip).put("avt", avt).toString()
+data class Tv(val name: String, val ip: String, val avt: String, val rc: String = "") {
+    fun toJson(): String = JSONObject().put("name", name).put("ip", ip).put("avt", avt).put("rc", rc).toString()
 
     companion object {
         fun fromJson(s: String?): Tv? {
             if (s == null) return null
             return try {
                 val o = JSONObject(s)
-                Tv(o.getString("name"), o.getString("ip"), o.getString("avt"))
+                Tv(o.getString("name"), o.getString("ip"), o.getString("avt"), o.optString("rc", ""))
             } catch (e: Exception) {
                 null
             }
@@ -33,6 +33,7 @@ data class Tv(val name: String, val ip: String, val avt: String) {
 /** Fala DLNA/UPnP com a TV, do mesmo jeito que o Web Video Caster (ConnectSDK). */
 object Dlna {
     const val AVT = "urn:schemas-upnp-org:service:AVTransport:1"
+    const val RC = "urn:schemas-upnp-org:service:RenderingControl:1"
 
     // ---------- descoberta ----------
     fun discover(ctx: Context, ip: String? = null): List<Tv> {
@@ -79,15 +80,19 @@ object Dlna {
         val name = doc.getElementsByTagName("friendlyName").item(0)?.textContent ?: "TV"
         val services = doc.getElementsByTagName("service")
         var avt: String? = null
+        var rc = ""
         for (i in 0 until services.length) {
             val e = services.item(i) as Element
             val type = e.getElementsByTagName("serviceType").item(0)?.textContent?.trim()
             if (type == AVT) {
                 val c = e.getElementsByTagName("controlURL").item(0)?.textContent?.trim()
                 if (c != null) avt = URL(URL(loc), c).toString()
+            } else if (type == RC) {
+                val c = e.getElementsByTagName("controlURL").item(0)?.textContent?.trim()
+                if (c != null) rc = URL(URL(loc), c).toString()
             }
         }
-        if (avt == null) null else Tv(name, URL(loc).host, avt)
+        if (avt == null) null else Tv(name, URL(loc).host, avt, rc)
     } catch (e: Exception) {
         null
     }
@@ -112,14 +117,14 @@ object Dlna {
         return text
     }
 
-    private fun soap(tv: Tv, action: String, args: String): String {
+    private fun soap(tv: Tv, action: String, args: String, svc: String = AVT, url: String = tv.avt): String {
         val body = "<?xml version=\"1.0\"?>" +
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
             "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
-            "<s:Body><u:$action xmlns:u=\"$AVT\">$args</u:$action></s:Body></s:Envelope>"
+            "<s:Body><u:$action xmlns:u=\"$svc\">$args</u:$action></s:Body></s:Envelope>"
         return http(
-            tv.avt, body,
-            mapOf("Content-Type" to "text/xml; charset=\"utf-8\"", "SOAPACTION" to "\"$AVT#$action\""),
+            url, body,
+            mapOf("Content-Type" to "text/xml; charset=\"utf-8\"", "SOAPACTION" to "\"$svc#$action\""),
             10000
         )
     }
@@ -151,6 +156,16 @@ object Dlna {
             Thread.sleep(2000)
             soap(tv, "Play", "$ID0<Speed>1</Speed>")
         }
+    }
+
+    /** Volume da própria TV (0 a 100), separado do volume do celular. Precisa de TV com RenderingControl. */
+    fun setVolume(tv: Tv, v: Int) {
+        soap(tv, "SetVolume", "$ID0<Channel>Master</Channel><DesiredVolume>${v.coerceIn(0, 100)}</DesiredVolume>", RC, tv.rc)
+    }
+
+    fun getVolume(tv: Tv): Int {
+        val r = soap(tv, "GetVolume", "$ID0<Channel>Master</Channel>", RC, tv.rc)
+        return Regex("<CurrentVolume>(\\d+)</CurrentVolume>").find(r)?.groupValues?.get(1)?.toInt() ?: 0
     }
 
     fun resume(tv: Tv): String = soap(tv, "Play", "$ID0<Speed>1</Speed>")

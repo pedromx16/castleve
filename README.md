@@ -29,4 +29,5 @@ Copie o `app-debug.apk`, abra e permita "instalar apps desconhecidos" quando o A
 - Atraso de alguns segundos (a TV enche o buffer antes de tocar). Se o som sair fora de sincronia com a imagem, ajuste `AUDIO_DELAY_US` em `MirrorService.kt`.
 - Links do **YouTube** ainda não funcionam no app (precisa de um extrator); o `cast.py` do PC continua servindo para isso.
 - Links de página comum usam um WebView invisível que pega o primeiro .mp4/.m3u8 que a página pedir.
-- Se a tela girar durante o espelhamento, o tamanho do vídeo não acompanha.
+- O vídeo sai sempre em 16:9: com o celular deitado enche a TV; em pé aparecem faixas pretas dos lados.
+- "Som só na TV" baixa o volume de mídia do celular a zero e devolve ao parar. Se o volume ficar baixo depois de o app fechar à força, é só subir de novo.

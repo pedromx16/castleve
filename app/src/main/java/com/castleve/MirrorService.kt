@@ -14,6 +14,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -43,6 +44,8 @@ import kotlin.concurrent.thread
  */
 /** Leva mensagens do serviço para a tela do app (quando ela está aberta). */
 object Bus {
+    /** Ganho do som enviado (0.0 a 1.0), usado quando a TV não deixa mudar o volume por rede. */
+    @Volatile var gain = 1.0f
     @Volatile var onSay: ((String) -> Unit)? = null
     fun say(msg: String) { onSay?.invoke(msg) }
 }
@@ -61,6 +64,8 @@ class MirrorService : Service() {
     private var mux: TsMuxer? = null
     private var audioOnly = false
     private var withAudio = true
+    private var muteLocal = false
+    private var savedVolume = -1
     private var server: ServerSocket? = null
     private var tv: Tv? = null
     private val clients = CopyOnWriteArrayList<Client>()
@@ -83,6 +88,7 @@ class MirrorService : Service() {
         if (running) return START_NOT_STICKY
         audioOnly = intent?.getBooleanExtra("audioOnly", false) ?: false
         withAudio = intent?.getBooleanExtra("withAudio", true) ?: true
+        muteLocal = intent?.getBooleanExtra("muteLocal", false) ?: false
         startFg()
         val code = intent?.getIntExtra("code", 0) ?: 0
         @Suppress("DEPRECATION")
@@ -133,14 +139,21 @@ class MirrorService : Service() {
 
         val audioOk = (audioOnly || withAudio) && setupAudio(proj)
         if (audioOnly && !audioOk) throw Exception("Sem captura de áudio (precisa de Android 10+ e da permissão de áudio)")
+        if (audioOk && muteLocal) {
+            // Som só na TV: baixa o volume de mídia do celular e devolve ao parar.
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            savedVolume = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            getSharedPreferences("cast", MODE_PRIVATE).edit().putInt("oldVolume", savedVolume).apply()
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+        }
         if (!audioOnly) mux = TsMuxer(hasVideo = true, hasAudio = audioOk, startUs = System.nanoTime() / 1000)
 
         if (!audioOnly) {
-            // Lado maior = 1280, medidas múltiplas de 16 (exigência de vários codificadores).
+            // Quadro fixo 16:9 (igual à TV). O Android encaixa a tela do celular dentro dele e
+            // acompanha a rotação: com o celular deitado a imagem ocupa a TV inteira.
             val dm = resources.displayMetrics
-            val scale = 1280f / maxOf(dm.widthPixels, dm.heightPixels)
-            val w = (dm.widthPixels * scale).toInt() / 16 * 16
-            val h = (dm.heightPixels * scale).toInt() / 16 * 16
+            val w = 1280
+            val h = 720
 
             val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -265,6 +278,19 @@ class MirrorService : Service() {
         }
     }
 
+    private fun applyGain(pcm: ByteArray, n: Int) {
+        val g = Bus.gain
+        if (g >= 0.999f) return
+        var i = 0
+        while (i + 1 < n) {
+            val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+            val o = (v * g).toInt()
+            pcm[i] = o.toByte()
+            pcm[i + 1] = (o shr 8).toByte()
+            i += 2
+        }
+    }
+
     private fun audioLoop() {
         val rec = recorder ?: return
         val pcm = ByteArray(4096) // 1024 amostras estéreo de 16 bits = 1 quadro AAC
@@ -273,7 +299,7 @@ class MirrorService : Service() {
             try {
                 while (running) {
                     val n = rec.read(pcm, 0, pcm.size)
-                    if (n > 0) broadcast(pcm.copyOf(n), true)
+                    if (n > 0) { applyGain(pcm, n); broadcast(pcm.copyOf(n), true) }
                 }
             } catch (e: Exception) {
                 Log.e("Mirror", "áudio parou", e)
@@ -288,6 +314,7 @@ class MirrorService : Service() {
             while (running) {
                 val n = rec.read(pcm, 0, pcm.size)
                 if (n <= 0) continue
+                applyGain(pcm, n)
                 val frames = n / 4
                 // Mesmo relógio do vídeo (monotônico). O trecho lido acabou de ser captado.
                 if (ptsUs < 0) ptsUs = System.nanoTime() / 1000 - frames * 1_000_000L / RATE - AUDIO_DELAY_US
@@ -404,6 +431,13 @@ class MirrorService : Service() {
         try { server?.close() } catch (e: Exception) { }
         clients.forEach { try { it.sock.close() } catch (e: Exception) { } }
         try { display?.release() } catch (e: Exception) { }
+        if (savedVolume >= 0) {
+            try {
+                (getSystemService(Context.AUDIO_SERVICE) as AudioManager)
+                    .setStreamVolume(AudioManager.STREAM_MUSIC, savedVolume, 0)
+            } catch (e: Exception) { }
+            savedVolume = -1
+        }
         try { recorder?.stop() } catch (e: Exception) { }
         try { recorder?.release() } catch (e: Exception) { }
         try { audioCodec?.stop() } catch (e: Exception) { }

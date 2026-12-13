@@ -19,6 +19,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -33,6 +34,9 @@ class MainActivity : Activity() {
     private var tv: Tv? = null
     private var audioOnly = false
     private lateinit var audioBox: CheckBox
+    private lateinit var muteBox: CheckBox
+    private lateinit var volLabel: TextView
+    private lateinit var volBar: SeekBar
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,6 +63,17 @@ class MainActivity : Activity() {
         root.addView(button("Estado da TV") { actSay { Dlna.state(it) } })
         audioBox = CheckBox(this).apply { text = "Enviar o áudio junto com a imagem"; isChecked = true }
         root.addView(audioBox)
+        muteBox = CheckBox(this).apply { text = "Som só na TV (silencia o celular)" }
+        root.addView(muteBox)
+        volLabel = TextView(this)
+        volBar = SeekBar(this).apply { max = 100; progress = 100 }
+        volBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) { showVol(p) }
+            override fun onStartTrackingTouch(sb: SeekBar) {}
+            override fun onStopTrackingTouch(sb: SeekBar) { applyVol(sb.progress) }
+        })
+        root.addView(volLabel)
+        root.addView(volBar)
         root.addView(button("Espelhar tela na TV") { startMirror(false) })
         root.addView(button("Mandar só o áudio do celular para a TV") { startMirror(true) })
         root.addView(button("Parar espelhamento / áudio") {
@@ -72,6 +87,7 @@ class MainActivity : Activity() {
             Regex("https?://\\S+").find(t)?.let { linkBox.setText(it.value) }
         }
         say(tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida.")
+        refreshVol()
     }
 
     override fun onResume() { super.onResume(); Bus.onSay = { say(it) } }
@@ -111,6 +127,38 @@ class MainActivity : Activity() {
         tv = t
         getSharedPreferences("cast", MODE_PRIVATE).edit().putString("tv", t.toJson()).apply()
         say("TV: ${t.name} (${t.ip})")
+        refreshVol()
+    }
+
+    // ---------- volume do som enviado ----------
+    private fun showVol(p: Int) {
+        val t = tv
+        volLabel.text = if (t != null && t.rc.isNotEmpty()) "Volume da TV: $p" else "Volume do som enviado: $p%"
+    }
+
+    /** Com TV que aceita, muda o volume da própria TV; senão, abaixa o som no app (só diminui). */
+    private fun applyVol(p: Int) {
+        val t = tv ?: return
+        if (t.rc.isNotEmpty()) {
+            Bus.gain = 1.0f
+            bg { Dlna.setVolume(t, p) }
+        } else {
+            Bus.gain = p / 100f
+        }
+    }
+
+    private fun refreshVol() {
+        val t = tv
+        if (t == null) { showVol(volBar.progress); return }
+        if (t.rc.isEmpty()) { Bus.gain = volBar.progress / 100f; showVol(volBar.progress); return }
+        thread {
+            try {
+                val v = Dlna.getVolume(t)
+                ui.post { volBar.progress = v; showVol(v) }
+            } catch (e: Exception) {
+                ui.post { showVol(volBar.progress) }
+            }
+        }
     }
 
     // ---------- TV ----------
@@ -227,6 +275,7 @@ class MainActivity : Activity() {
                 .putExtra("tv", t.toJson())
                 .putExtra("audioOnly", audioOnly)
                 .putExtra("withAudio", audioBox.isChecked)
+                .putExtra("muteLocal", muteBox.isChecked)
             startForegroundService(i)
             say(if (audioOnly) "Enviando o áudio... a TV deve começar a tocar em alguns segundos."
                 else "Espelhando... a TV deve mostrar a tela em alguns segundos.")
