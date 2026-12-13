@@ -41,6 +41,12 @@ import kotlin.concurrent.thread
  * Depois manda o endereço http://<ip do celular>:8765/live.ts para a TV via DLNA.
  * O celular precisa continuar com este serviço ligado enquanto espelha.
  */
+/** Leva mensagens do serviço para a tela do app (quando ela está aberta). */
+object Bus {
+    @Volatile var onSay: ((String) -> Unit)? = null
+    fun say(msg: String) { onSay?.invoke(msg) }
+}
+
 class MirrorService : Service() {
     private class Client(val sock: Socket) {
         val q = LinkedBlockingQueue<ByteArray>(300)
@@ -127,7 +133,7 @@ class MirrorService : Service() {
 
         val audioOk = (audioOnly || withAudio) && setupAudio(proj)
         if (audioOnly && !audioOk) throw Exception("Sem captura de áudio (precisa de Android 10+ e da permissão de áudio)")
-        mux = TsMuxer(hasVideo = !audioOnly, hasAudio = audioOk, startUs = System.nanoTime() / 1000)
+        if (!audioOnly) mux = TsMuxer(hasVideo = true, hasAudio = audioOk, startUs = System.nanoTime() / 1000)
 
         if (!audioOnly) {
             // Lado maior = 1280, medidas múltiplas de 16 (exigência de vários codificadores).
@@ -161,13 +167,15 @@ class MirrorService : Service() {
         codec?.let { enc -> thread { encodeLoop(enc) } }
         if (audioOk) thread { audioLoop() }
 
-        val url = "http://${phoneIp()}:$port/live.ts"
+        val url = "http://${phoneIp()}:$port/" + (if (audioOnly) "live.wav" else "live.ts")
         val t = tv!!
         thread {
             try {
-                Dlna.play(t, url, "video/mp2t", "00")
+                Dlna.play(t, url, if (audioOnly) "audio/wav" else "video/mp2t", "00")
+                Bus.say("A TV aceitou o fluxo. Aguarde alguns segundos.")
             } catch (e: Exception) {
                 Log.e("Mirror", "TV recusou", e)
+                Bus.say("Erro: ${e.message}")
             }
         }
     }
@@ -235,17 +243,19 @@ class MirrorService : Service() {
                 .setAudioFormat(af)
                 .setBufferSizeInBytes(maxOf(min, 8192) * 2)
                 .build()
-            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 2).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            if (!audioOnly) {
+                val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, RATE, 2).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                }
+                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                enc.start()
+                audioCodec = enc
             }
-            val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            enc.start()
             rec.startRecording()
             recorder = rec
-            audioCodec = enc
             true
         } catch (e: Exception) {
             Log.e("Mirror", "áudio indisponível", e)
@@ -257,9 +267,21 @@ class MirrorService : Service() {
 
     private fun audioLoop() {
         val rec = recorder ?: return
+        val pcm = ByteArray(4096) // 1024 amostras estéreo de 16 bits = 1 quadro AAC
+        if (audioOnly) {
+            // Só áudio: manda o som sem compactar (WAV/PCM), o formato que qualquer TV entende.
+            try {
+                while (running) {
+                    val n = rec.read(pcm, 0, pcm.size)
+                    if (n > 0) broadcast(pcm.copyOf(n), true)
+                }
+            } catch (e: Exception) {
+                Log.e("Mirror", "áudio parou", e)
+            }
+            return
+        }
         val enc = audioCodec ?: return
         val mux = mux ?: return
-        val pcm = ByteArray(4096) // 1024 amostras estéreo de 16 bits = 1 quadro AAC
         val info = MediaCodec.BufferInfo()
         var ptsUs = -1L
         try {
@@ -296,6 +318,16 @@ class MirrorService : Service() {
         } catch (e: Exception) {
             Log.e("Mirror", "áudio parou", e)
         }
+    }
+
+    /** Cabeçalho WAV (PCM 16 bits, estéreo, 48 kHz) com tamanho "infinito", para transmissão ao vivo. */
+    private fun wavHeader(): ByteArray {
+        val h = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray()); h.putInt(-1)
+        h.put("WAVE".toByteArray()); h.put("fmt ".toByteArray()); h.putInt(16)
+        h.putShort(1); h.putShort(2); h.putInt(RATE); h.putInt(RATE * 4); h.putShort(4); h.putShort(16)
+        h.put("data".toByteArray()); h.putInt(-1)
+        return h.array()
     }
 
     /** Cabeçalho ADTS de 7 bytes: AAC-LC, 48 kHz, estéreo. */
@@ -338,13 +370,14 @@ class MirrorService : Service() {
                 if (l.isEmpty()) break
             }
             val out = s.getOutputStream()
-            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n" +
+            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${if (audioOnly) "audio/wav" else "video/mp2t"}\r\nConnection: close\r\n" +
                 "Cache-Control: no-cache\r\ntransferMode.dlna.org: Streaming\r\n" +
                 "contentFeatures.dlna.org: DLNA.ORG_OP=00;DLNA.ORG_CI=0;" +
                 "DLNA.ORG_FLAGS=01700000000000000000000000000000\r\n\r\n"
             out.write(hdr.toByteArray())
             out.flush()
             if (first.startsWith("HEAD")) return
+            if (audioOnly) out.write(wavHeader())
             val c = Client(s)
             if (audioOnly) c.waitKey = false
             clients.add(c)

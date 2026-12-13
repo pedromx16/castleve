@@ -129,12 +129,22 @@ object Dlna {
     // ---------- comandos ----------
     fun play(tv: Tv, url: String, mime: String = mimeOf(url), op: String = "01") {
         val u = encodeUrl(url)
-        soap(
-            tv, "SetAVTransportURI",
-            "$ID0<CurrentURI>${esc(u)}</CurrentURI>" +
-                "<CurrentURIMetaData>${esc(didl(u, mime, op))}</CurrentURIMetaData>"
-        )
-        // Igual ao app: Play logo depois do SetAVTransportURI, sem Stop antes.
+        val setUri = {
+            soap(
+                tv, "SetAVTransportURI",
+                "$ID0<CurrentURI>${esc(u)}</CurrentURI>" +
+                    "<CurrentURIMetaData>${esc(didl(u, mime, op))}</CurrentURIMetaData>"
+            )
+        }
+        try {
+            setUri()
+        } catch (e: Exception) {
+            // TV ainda presa na sessão anterior (erro 701/500): para, espera e tenta de novo.
+            try { stop(tv) } catch (x: Exception) { }
+            Thread.sleep(2000)
+            setUri()
+        }
+        // Igual ao app: Play logo depois do SetAVTransportURI.
         try {
             soap(tv, "Play", "$ID0<Speed>1</Speed>")
         } catch (e: Exception) {

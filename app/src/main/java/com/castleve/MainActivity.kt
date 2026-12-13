@@ -74,6 +74,9 @@ class MainActivity : Activity() {
         say(tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida.")
     }
 
+    override fun onResume() { super.onResume(); Bus.onSay = { say(it) } }
+    override fun onPause() { super.onPause(); Bus.onSay = null }
+
     // ---------- helpers ----------
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
         text = label

@@ -4,7 +4,7 @@ App Android sem dependências externas, com duas funções:
 
 1. **Enviar link para a TV** (DLNA, igual ao Web Video Caster): manda só o endereço do vídeo; a TV baixa e toca sozinha, e você pode fechar o app.
 2. **Espelhar a tela + áudio do celular** na TV: captura a tela e o som que o celular toca, codifica em H.264 + AAC, serve em MPEG-TS pela rede local e manda o endereço para a TV. Aqui o app precisa continuar ligado (aparece uma notificação com o botão "Parar").
-3. **Mandar só o áudio do celular para a TV** (sem imagem): mesmo caminho, sem o vídeo.
+3. **Mandar só o áudio do celular para a TV** (sem imagem): manda o som em WAV/PCM, formato que as TVs entendem. Não usa o microfone: só o que o celular está tocando.
 
 A TV pode ser achada na rede ("Procurar TVs") ou pelo **IP** digitado ("Usar este IP").
 Também dá para compartilhar um link de outro app (Compartilhar > Cast Leve).
