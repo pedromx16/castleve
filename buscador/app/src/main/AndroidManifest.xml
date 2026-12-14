@@ -29,6 +29,7 @@
         </activity>
 
         <activity android:name=".BrowserActivity" android:exported="false" android:label="Cast Leve - Navegador" />
+        <activity android:name=".RemoteActivity" android:exported="false" android:label="Controle da TV" />
 
         <service
             android:name=".MirrorService"

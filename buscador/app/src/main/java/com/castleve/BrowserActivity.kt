@@ -5,12 +5,14 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Message
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -67,9 +69,11 @@ class BrowserActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var bar: EditText
     private lateinit var status: TextView
-    private lateinit var listHead: TextView
-    private lateinit var listView: ListView
-    private lateinit var adapter: ArrayAdapter<String>
+    private lateinit var videosBtn: Button
+    private lateinit var top: LinearLayout
+    private var fullscreen = false
+    private var resumed = false
+    private var blocked = 0
     private var shown: List<Media> = emptyList()
     private var sink: Set<String> = emptySet()
     private val prefs by lazy { getSharedPreferences("cast", MODE_PRIVATE) }
@@ -96,39 +100,27 @@ class BrowserActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, _, _ -> go(text.toString()); true }
         }
-        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row1.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row1.addView(small("Ir") { go(bar.text.toString()) })
+        top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        top.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(small("Ir") { go(bar.text.toString()) })
 
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row2.addView(small("Voltar", 1f) { if (web.canGoBack()) web.goBack() })
-        row2.addView(small("Recarregar", 1f) { web.reload() })
-        row2.addView(small("TV", 1f) { pickTv() })
-        row2.addView(small("Ajustes", 1f) { settingsDialog() })
-        row2.addView(small("Log", 1f) { showLog() })
-
-        status = TextView(this).apply { textSize = 12f }
+        status = TextView(this).apply {
+            textSize = 11f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setOnClickListener { showLog() } // toque para ver a mensagem inteira e o histórico
+        }
         web = WebView(this)
-        listHead = TextView(this).apply { textSize = 13f; setPadding(0, pad, 0, 0) }
-        adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getView(position, convertView, parent) as TextView
-                v.textSize = 13f
-                v.maxLines = 3
-                return v
-            }
-        }
-        listView = ListView(this).apply {
-            adapter = this@BrowserActivity.adapter
-            setOnItemClickListener { _, _, pos, _ -> shown.getOrNull(pos)?.let { send(it) } }
-        }
 
-        root.addView(row1)
-        root.addView(row2)
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bottom.addView(small("☰") { showMenu() })
+        videosBtn = small("Vídeos (0)", 1f) { showVideos() }
+        bottom.addView(videosBtn)
+
+        root.addView(top)
         root.addView(status)
         root.addView(web, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        root.addView(listHead)
-        root.addView(listView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (150 * resources.displayMetrics.density).toInt()))
+        root.addView(bottom)
         setContentView(root)
 
         setupWeb()
@@ -141,6 +133,7 @@ class BrowserActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         web.onResume()
         Bus.onSay = { say(it) }
         tv = Tv.fromJson(prefs.getString("tv", null))
@@ -151,6 +144,7 @@ class BrowserActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         ui.removeCallbacks(poll)
         Bus.onSay = null
         web.onPause()
@@ -317,7 +311,7 @@ class BrowserActivity : Activity() {
         val s = web.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
-        s.setSupportMultipleWindows(false)
+        s.setSupportMultipleWindows(true) // para interceptar pop-ups (onCreateWindow)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         applyUserAgent()
 
@@ -326,6 +320,33 @@ class BrowserActivity : Activity() {
             val k = kindOf(url) ?: if (mime?.startsWith("video/") == true) "video" else null
             if (k != null) addMedia(Media(url, k))
             say("Link de arquivo capturado. Veja 'Enviar para a TV'.")
+        }
+
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(v: WebView, dialog: Boolean, userGesture: Boolean, resultMsg: Message): Boolean {
+                if (!userGesture) { countBlocked("pop-up", "(sem toque)"); return false }
+                // Link que abre em outra aba por toque do usuário: pega o endereço e abre na mesma aba,
+                // a não ser que seja de anúncio. Assim nunca sobra uma aba escondida sem como fechar.
+                val tmp = WebView(this@BrowserActivity)
+                var done = false
+                fun take(u: String?) {
+                    if (done || u.isNullOrEmpty() || u == "about:blank") return
+                    done = true
+                    ui.post {
+                        if (adblock && isAd(u)) countBlocked("pop-up", u) else web.loadUrl(u)
+                        tmp.destroy()
+                    }
+                }
+                tmp.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(w: WebView, r: WebResourceRequest): Boolean {
+                        take(r.url.toString()); return true
+                    }
+                    override fun onPageStarted(w: WebView, url: String, f: Bitmap?) { take(url); w.stopLoading() }
+                }
+                (resultMsg.obj as WebView.WebViewTransport).webView = tmp
+                resultMsg.sendToTarget()
+                return true
+            }
         }
 
         web.webViewClient = object : WebViewClient() {
@@ -340,7 +361,16 @@ class BrowserActivity : Activity() {
 
             override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
                 val sc = r.url.scheme ?: return true
-                return sc != "http" && sc != "https" && sc != "about"
+                if (sc != "http" && sc != "https" && sc != "about") return true
+                val to = r.url.toString()
+                if (adblock && isAd(to)) { countBlocked("anúncio", to); return true }
+                // Anúncio típico: a página se redireciona sozinha (sem toque) para outro site.
+                if (r.isForMainFrame && !r.hasGesture() && !r.isRedirect) {
+                    val from = try { URL(v.url ?: "").host } catch (e: Exception) { "" }
+                    val dest = r.url.host ?: ""
+                    if (from.isNotEmpty() && site(from) != site(dest)) { countBlocked("redirecionamento", to); return true }
+                }
+                return false
             }
 
             override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
@@ -356,6 +386,19 @@ class BrowserActivity : Activity() {
                 refreshSend()
             }
         }
+    }
+
+    private fun countBlocked(what: String, url: String) {
+        blocked++
+        val h = try { URL(url).host } catch (e: Exception) { url }
+        say("Bloqueado: $what ($h). Total bloqueado nesta sessão: $blocked")
+    }
+
+    /** "a.b.exemplo.com.br" -> "exemplo.com.br" (aproximado, suficiente para comparar sites). */
+    private fun site(h: String): String {
+        val p = h.lowercase().split('.')
+        val sld = setOf("com", "net", "org", "gov", "edu", "co")
+        return if (p.size >= 3 && p[p.size - 2] in sld) p.takeLast(3).joinToString(".") else p.takeLast(2).joinToString(".")
     }
 
     private val desktopUa =
@@ -470,11 +513,44 @@ class BrowserActivity : Activity() {
     private fun refreshSend() {
         val list = synchronized(media) { media.values.toList() }.sortedBy { it.rank }
         shown = list
-        adapter.clear()
-        adapter.addAll(list.map { label(it) })
-        adapter.notifyDataSetChanged()
-        listHead.text = if (list.isEmpty()) "Nenhum vídeo ainda. Abra a página e toque em play no vídeo."
-        else "Vídeos encontrados (${list.size}). Toque em um para enviar à TV:"
+        ui.post {
+            videosBtn.text = if (list.isEmpty()) "Vídeos (0)" else "Vídeos encontrados (${list.size}) — toque para enviar à TV"
+        }
+    }
+
+    private fun showVideos() {
+        if (shown.isEmpty()) {
+            say("Nenhum vídeo ainda. Abra a página e toque em play no vídeo.")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Enviar qual vídeo para a TV?")
+            .setItems(shown.map { label(it) }.toTypedArray()) { _, i -> send(shown[i]) }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun showMenu() {
+        val items = arrayOf(
+            "Voltar", "Avançar", "Recarregar", "Escolher a TV", "Controle remoto da TV",
+            "Ajustes", "Log / mensagens", if (fullscreen) "Mostrar barra de endereço" else "Tela cheia (esconder barras)",
+        )
+        AlertDialog.Builder(this).setItems(items) { _, i ->
+            when (i) {
+                0 -> if (web.canGoBack()) web.goBack()
+                1 -> if (web.canGoForward()) web.goForward()
+                2 -> web.reload()
+                3 -> pickTv()
+                4 -> startActivity(Intent(this, RemoteActivity::class.java))
+                5 -> settingsDialog()
+                6 -> showLog()
+                7 -> {
+                    fullscreen = !fullscreen
+                    top.visibility = if (fullscreen) View.GONE else View.VISIBLE
+                    status.visibility = if (fullscreen) View.GONE else View.VISIBLE
+                }
+            }
+        }.show()
     }
 
     private fun label(m: Media): String {
@@ -587,7 +663,7 @@ class BrowserActivity : Activity() {
         val s = watch(job.t, 5)
         val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
         when {
-            s == "PLAYING" -> say("A TV está tocando. Pode fechar o app.")
+            s == "PLAYING" -> { say("A TV está tocando. Pode fechar o app."); openRemote() }
             refused && mode == 3 -> {
                 say("A TV não aceitou este vídeo. Convertendo...")
                 convert(job)
@@ -613,7 +689,7 @@ class BrowserActivity : Activity() {
         val s = watch(job.t, 10)
         val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
         when {
-            s == "PLAYING" -> say("A TV está tocando (repassado pelo celular). Pode fechar o app; fica uma notificação com 'Parar'.")
+            s == "PLAYING" -> { say("A TV está tocando (repassado pelo celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
             refused && mode == 3 -> { say("A TV não tocou. Convertendo..."); convert(job) }
             refused && mode == 1 -> ui.post {
                 askConvert(job, "A TV recebeu o vídeo em http, mas não conseguiu tocar.", false)
@@ -637,7 +713,7 @@ class BrowserActivity : Activity() {
             throw Exception("O Android não deixou iniciar o serviço (deixe o app aberto até a TV tocar): ${e.message}")
         }
         val s = watch(t, 12)
-        if (s == "PLAYING") say("A TV está tocando (convertido no celular). Pode fechar o app; fica uma notificação com 'Parar'.")
+        if (s == "PLAYING") { say("A TV está tocando (convertido no celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
     }
 
     /** O PC baixa, converte para H.264+AAC em MPEG-TS e serve; a TV toca esse endereço. */
@@ -650,6 +726,7 @@ class BrowserActivity : Activity() {
             if (s == "PLAYING") "A TV está tocando (convertido no PC). Pode fechar o app, mas deixe o PC ligado com o conversor aberto."
             else "Enviado pelo PC (estado da TV: $s). Se não tocar, veja a janela do conversor no PC."
         )
+        if (s == "PLAYING") openRemote()
     }
 
     /** Confere por alguns segundos se a TV realmente começou. Devolve o último estado (ou PLAYING). */
@@ -709,6 +786,11 @@ class BrowserActivity : Activity() {
     }
 
     private fun tvText() = tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida."
+
+    /** Abre o controle da TV (voltar, pausar, avançar, tempo e motivo se parar) assim que ela começa a tocar. */
+    private fun openRemote() {
+        ui.post { if (resumed) startActivity(Intent(this, RemoteActivity::class.java)) }
+    }
 
     private fun showLog() {
         val tvv = TextView(this).apply {

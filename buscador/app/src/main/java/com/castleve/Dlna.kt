@@ -134,12 +134,14 @@ object Dlna {
         "Play" -> "começar a tocar"
         "Stop" -> "parar"
         "Pause" -> "pausar"
+        "Seek" -> "avançar ou voltar"
         "GetTransportInfo" -> "informar o estado"
         else -> a
     }
 
     /** Traduz o código de erro UPnP/DLNA para uma frase que diz o motivo e o que costuma resolver. */
     private fun reason(code: String): String = when (code) {
+        "710", "711" -> "a TV não aceita pular para esse ponto (este vídeo não permite avançar ou voltar)"
         "716" -> "a TV não conseguiu abrir esse endereço (link https, bloqueado, expirado ou que ela não alcança)"
         "714" -> "a TV não aceita esse tipo de arquivo (formato)"
         "704", "709" -> "a TV não toca esse formato de vídeo"
@@ -241,6 +243,37 @@ object Dlna {
         val r = soap(tv, "GetTransportInfo", ID0)
         return Regex("<CurrentTransportState>(.*?)</CurrentTransportState>")
             .find(r)?.groupValues?.get(1) ?: "?"
+    }
+
+    /** Posição atual e duração, em segundos (duração 0 = a TV não informa, ex.: transmissão ao vivo). */
+    class Pos(val rel: Int, val dur: Int)
+
+    private fun secs(t: String?): Int {
+        val m = Regex("(\\d+):(\\d+):(\\d+)").find(t ?: "") ?: return 0
+        return m.groupValues[1].toInt() * 3600 + m.groupValues[2].toInt() * 60 + m.groupValues[3].toInt()
+    }
+
+    fun position(tv: Tv): Pos {
+        val r = soap(tv, "GetPositionInfo", ID0)
+        return Pos(
+            secs(Regex("<RelTime>(.*?)</RelTime>").find(r)?.groupValues?.get(1)),
+            secs(Regex("<TrackDuration>(.*?)</TrackDuration>").find(r)?.groupValues?.get(1)),
+        )
+    }
+
+    /** Estado (PLAYING, PAUSED_PLAYBACK, STOPPED...) e situação (OK ou ERROR_OCCURRED). */
+    fun transport(tv: Tv): Pair<String, String> {
+        val r = soap(tv, "GetTransportInfo", ID0)
+        return Pair(
+            Regex("<CurrentTransportState>(.*?)</CurrentTransportState>").find(r)?.groupValues?.get(1) ?: "?",
+            Regex("<CurrentTransportStatus>(.*?)</CurrentTransportStatus>").find(r)?.groupValues?.get(1) ?: "",
+        )
+    }
+
+    fun seek(tv: Tv, sec: Int) {
+        val s = sec.coerceAtLeast(0)
+        val t = "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60)
+        soap(tv, "Seek", "$ID0<Unit>REL_TIME</Unit><Target>$t</Target>")
     }
 
     // ---------- formatos que a TV declara aceitar ----------
