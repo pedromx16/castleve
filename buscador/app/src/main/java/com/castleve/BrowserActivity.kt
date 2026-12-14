@@ -5,7 +5,10 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Message
 import android.os.Handler
@@ -13,6 +16,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -28,6 +32,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -78,8 +83,8 @@ class BrowserActivity : Activity() {
         var title = ""
         var opener: Tab? = null      // aba de onde esta foi aberta (ao fechar, volta para ela)
         var pending: String? = null  // endereço a carregar quando a aba for mostrada (aba restaurada)
-        lateinit var chip: LinearLayout
-        lateinit var chipTitle: TextView
+        var home = false             // true = mostra a página inicial (atalhos) por cima do WebView
+        var thumb: Bitmap? = null    // miniatura para a grade de abas
     }
 
     private class Fav(var name: String, val url: String)
@@ -94,11 +99,15 @@ class BrowserActivity : Activity() {
     private val favs = ArrayList<Fav>()
     private var lastBlockedPopup: String? = null
     private lateinit var holder: FrameLayout
-    private lateinit var tabStrip: LinearLayout
-    private lateinit var tabScroll: HorizontalScrollView
-    private lateinit var tabRow: LinearLayout
-    private lateinit var favStrip: LinearLayout
-    private lateinit var favRow: LinearLayout
+    private lateinit var omni: LinearLayout
+    private lateinit var tabCountBtn: TextView
+    private lateinit var ntp: ScrollView
+    private lateinit var switcher: FrameLayout
+    private lateinit var switcherGrid: LinearLayout
+    private lateinit var switcherCount: TextView
+    private lateinit var switchSearch: EditText
+    private var switcherFilter = ""
+    private val recents = ArrayList<Fav>()
     private lateinit var starBtn: TextView
     private lateinit var bar: EditText
     private lateinit var status: TextView
@@ -121,78 +130,101 @@ class BrowserActivity : Activity() {
         super.onCreate(savedInstanceState)
         loadSettings()
         loadFavs()
+        loadRecents()
 
-        val pad = (8 * resources.displayMetrics.density).toInt()
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+        val pad = dp(8)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            setBackgroundColor(cBg)
+        }
+        window.decorView.setBackgroundColor(cBg)
 
+        // Barra de cima (como no Chrome): [início] [ endereço ☆ ] [nº de abas] [⋮]
         bar = EditText(this).apply {
-            hint = "Buscar ou digitar endereço"
+            hint = "Pesquise ou digite o endereço"
+            setHintTextColor(cSub)
+            setTextColor(cText)
+            textSize = 14f
+            background = null
             setSingleLine()
+            setSelectAllOnFocus(true)
+            setPadding(dp(14), dp(10), dp(4), dp(10))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, _, _ -> go(text.toString()); true }
         }
-        val addr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        addr.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        addr.addView(small("Ir") { go(bar.text.toString()) })
-
-        // Barra de abas: [aba × ][aba × ] ... [+]
-        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        tabScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(tabStrip)
-        }
-        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        tabRow.addView(tabScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        tabRow.addView(barButton("+") { newTab() })
-
-        // Barra de favoritos: [☆] [site] [site] ...
         starBtn = barButton("☆") { toggleFav() }
-        favStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val favScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            addView(favStrip)
+        omni = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cSurface, 24, 0, 0)
         }
-        favRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        favRow.addView(starBtn)
-        favRow.addView(favScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        omni.addView(bar, LinearLayout.LayoutParams(0, WC, 1f))
+        omni.addView(starBtn)
+
+        tabCountBtn = TextView(this).apply {
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(cText)
+            background = rounded(0, 6, cText, 2)
+            setOnClickListener { openSwitcher() }
+        }
+        val addr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        addr.addView(barButton("⌂") { showHomePage() })
+        addr.addView(omni, LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(2), 0, dp(6), 0) })
+        addr.addView(tabCountBtn, LinearLayout.LayoutParams(dp(30), dp(30)).apply { setMargins(dp(2), 0, dp(2), 0) })
+        addr.addView(barButton("⋮") { showMenu() })
 
         top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         top.addView(addr)
-        top.addView(tabRow)
-        top.addView(favRow)
 
         status = TextView(this).apply {
             textSize = 11f
             maxLines = 1
+            setTextColor(cSub)
             ellipsize = android.text.TextUtils.TruncateAt.END
             setOnClickListener { showLog() } // toque para ver a mensagem inteira e o histórico
         }
         holder = FrameLayout(this)
 
+        // Página inicial (atalhos): fica POR CIMA dos WebViews, que são colocados no índice 0.
+        ntp = ScrollView(this).apply { setBackgroundColor(cBg); isFillViewport = true; visibility = View.GONE }
+        holder.addView(ntp, FrameLayout.LayoutParams(MP, MP))
+
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        bottom.addView(small("☰") { showMenu() })
         videosBtn = small("Vídeos (0)", 1f) { showVideos() }
         bottom.addView(videosBtn)
 
         root.addView(top)
         root.addView(status)
-        root.addView(holder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(holder, LinearLayout.LayoutParams(MP, 0, 1f))
         root.addView(bottom)
-        setContentView(root)
+
+        buildSwitcherShell(pad)
+        val frame = FrameLayout(this)
+        frame.addView(root, FrameLayout.LayoutParams(MP, MP))
+        frame.addView(switcher, FrameLayout.LayoutParams(MP, MP))
+        setContentView(frame)
 
         // Abas: se o Android matou o app e está restaurando, volta com as mesmas abas.
         val saved = savedInstanceState?.getStringArrayList("tabs")
         val start = intent?.dataString
         if (!saved.isNullOrEmpty()) {
-            saved.forEach { u -> addTab(null).pending = u.ifEmpty { homeUrl() } }
+            saved.forEach { u ->
+                val t = addTab(null)
+                if (u.isEmpty() || u == "about:home") t.home = true else t.pending = u
+            }
             curIdx = (savedInstanceState?.getInt("cur", 0) ?: 0).coerceIn(0, tabs.size - 1)
         } else {
-            addTab(null)
+            val t0 = addTab(null)
+            if (start == null) t0.home = true // sem endereço: abre a página inicial
             curIdx = 0
         }
         renderFavs()
         applyBars()
+        updateHome()
         refreshSend()
         say(tvText())
 
@@ -200,7 +232,7 @@ class BrowserActivity : Activity() {
             if (!saved.isNullOrEmpty()) select(curIdx)
             else {
                 select(0)
-                if (start != null) go(start) else web.loadUrl(homeUrl())
+                if (start != null) go(start)
             }
         }
     }
@@ -214,16 +246,15 @@ class BrowserActivity : Activity() {
     // Se mesmo assim o Android matar o app (pouca memória), guarda os endereços das abas.
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putStringArrayList("tabs", ArrayList(tabs.map { it.web.url ?: it.pending ?: "" }))
+        outState.putStringArrayList(
+            "tabs",
+            ArrayList(tabs.map { if (it.home) "about:home" else it.web.url ?: it.pending ?: "" })
+        )
         outState.putInt("cur", curIdx)
     }
 
-    /** Na horizontal sobra pouco espaço: esconde abas e favoritos (continuam no menu ☰). */
     private fun applyBars() {
-        val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         top.visibility = if (fullscreen) View.GONE else View.VISIBLE
-        tabRow.visibility = if (land) View.GONE else View.VISIBLE
-        favRow.visibility = if (land) View.GONE else View.VISIBLE
         status.visibility = if (fullscreen) View.GONE else View.VISIBLE
     }
 
@@ -261,6 +292,12 @@ class BrowserActivity : Activity() {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
+            switcher.visibility == View.VISIBLE -> closeSwitcher()
+            cur.home && web.url != null -> { // voltou da página inicial para a página que estava aberta
+                cur.home = false
+                updateHome()
+                bar.setText(web.url)
+            }
             web.canGoBack() -> web.goBack()
             tabs.size > 1 -> closeTab(cur) // aba aberta por link/pop-up: fecha e volta para a anterior
             else -> super.onBackPressed()
@@ -429,6 +466,7 @@ class BrowserActivity : Activity() {
         w.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(v: WebView, title: String?) {
                 t.title = title ?: ""
+                recentTitle(v.url, title)
                 renderTabs()
             }
 
@@ -506,7 +544,8 @@ class BrowserActivity : Activity() {
 
             override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) {
                 val isCur = t === tabs.getOrNull(curIdx)
-                if (isCur && !bar.hasFocus()) bar.setText(url)
+                if (isCur && !t.home && !bar.hasFocus()) bar.setText(url)
+                if (!isReload) noteRecent(url)
                 synchronized(t.media) { t.media.values.removeAll { it.kind == "youtube" } }
                 YouTubeDial.videoId(url)?.let { addMedia(t, Media(url, "youtube", it)) }
                 if (isCur) { refreshSend(); updateStar() }
@@ -564,6 +603,9 @@ class BrowserActivity : Activity() {
         val t = text.trim()
         if (t.isEmpty()) return
         bar.clearFocus()
+        hideKeyboard()
+        cur.home = false // sai da página inicial e mostra o site
+        updateHome()
         web.loadUrl(toUrl(t))
     }
 
@@ -676,8 +718,9 @@ class BrowserActivity : Activity() {
     private fun showMenu() {
         val items = ArrayList<Item>()
         items.add(Item("Nova aba") { newTab() })
-        items.add(Item("Abas abertas (${tabs.size})") { showTabs() })
+        items.add(Item("Abas abertas (${tabs.size})") { openSwitcher() })
         if (tabs.size > 1) items.add(Item("Fechar esta aba") { closeTab(cur) })
+        items.add(Item("Página inicial") { showHomePage() })
         items.add(Item("Favoritos") { showFavs() })
         items.add(Item("Salvar / tirar dos favoritos") { toggleFav() })
         items.add(Item("Voltar") { if (web.canGoBack()) web.goBack() })
@@ -692,6 +735,7 @@ class BrowserActivity : Activity() {
         items.add(Item("Escolher a TV") { pickTv() })
         items.add(Item("Controle remoto da TV") { startActivity(Intent(this, RemoteActivity::class.java)) })
         items.add(Item("Ajustes") { settingsDialog() })
+        items.add(Item("Histórico") { showHistory() })
         items.add(Item("Log / mensagens") { showLog() })
         items.add(Item(if (fullscreen) "Mostrar barra de endereço" else "Tela cheia (esconder barras)") {
             fullscreen = !fullscreen
@@ -702,11 +746,189 @@ class BrowserActivity : Activity() {
             .show()
     }
 
-    // ---------- abas ----------
+    // ---------- visual (cores e peças) ----------
+    private val MP = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WC = ViewGroup.LayoutParams.WRAP_CONTENT
+
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    // Claro ou escuro, conforme o tema do celular.
+    private val night: Boolean
+        get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    private val cBg: Int get() = if (night) 0xFF1B1B1F.toInt() else 0xFFFFFFFF.toInt()
+    private val cSurface: Int get() = if (night) 0xFF2B2D31.toInt() else 0xFFEEF0F4.toInt()
+    private val cText: Int get() = if (night) 0xFFE3E3E8.toInt() else 0xFF1B1B1F.toInt()
+    private val cSub: Int get() = if (night) 0xFF9AA0A6.toInt() else 0xFF5F6368.toInt()
+    private val cAccent: Int get() = if (night) 0xFFA8C7FA.toInt() else 0xFF1A73E8.toInt()
+    private val cCardActive: Int get() = if (night) 0xFF3A4A66.toInt() else 0xFFD3E3FD.toInt()
+
+    private val dotColors = intArrayOf(
+        0xFF5C6BC0.toInt(), 0xFF26A69A.toInt(), 0xFFEF6C00.toInt(), 0xFF8E24AA.toInt(),
+        0xFF3949AB.toInt(), 0xFFD81B60.toInt(), 0xFF00897B.toInt(), 0xFF6D4C41.toInt()
+    )
+
+    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int, strokeDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
+        }
+
+    /** Bolinha colorida com a inicial do site (no lugar do ícone). */
+    private fun dot(label: String, sizeDp: Int, plus: Boolean = false): TextView = TextView(this).apply {
+        text = if (plus) "+" else (label.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "•")
+        gravity = Gravity.CENTER
+        setTextColor(Color.WHITE)
+        textSize = sizeDp * 0.42f
+        setTypeface(Typeface.DEFAULT_BOLD)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (plus) cSub else dotColors[Math.floorMod(label.lowercase().hashCode(), dotColors.size)])
+        }
+    }
+
+    /** Botão simples da barra (⌂, ☆, ⋮). */
+    private fun barButton(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 20f
+        gravity = Gravity.CENTER
+        setTextColor(cText)
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        setOnClickListener { onClick() }
+    }
+
+    private fun hideKeyboard() {
+        val im = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        currentFocus?.let { im.hideSoftInputFromWindow(it.windowToken, 0) }
+    }
+
+    // ---------- página inicial (atalhos) ----------
+    private fun showHomePage() {
+        cur.home = true
+        closeSwitcher()
+        updateHome()
+    }
+
+    /** Mostra ou esconde a página inicial conforme a aba atual. */
+    private fun updateHome() {
+        val h = tabs.getOrNull(curIdx)?.home == true
+        if (h) buildNtp()
+        ntp.visibility = if (h) View.VISIBLE else View.GONE
+        if (h) { bar.setText(""); bar.clearFocus() }
+        if (tabs.isNotEmpty()) updateStar()
+    }
+
+    private fun shortcut(label: String, plus: Boolean, onClick: () -> Unit, onLong: (() -> Unit)?): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(2), dp(6), dp(2), dp(6))
+            setOnClickListener { onClick() }
+            if (onLong != null) setOnLongClickListener { onLong(); true }
+        }
+        cell.addView(dot(label, 48, plus), LinearLayout.LayoutParams(dp(48), dp(48)).apply { bottomMargin = dp(6) })
+        cell.addView(TextView(this).apply {
+            text = label
+            textSize = 11f
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(cText)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        return cell
+    }
+
+    private fun buildNtp() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(32), dp(16), dp(24))
+        }
+        box.addView(TextView(this).apply {
+            text = "Cast Leve"
+            textSize = 34f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(cText)
+            setPadding(0, dp(24), 0, dp(24))
+        })
+        val search = EditText(this).apply {
+            hint = "Pesquise ou digite o endereço"
+            setHintTextColor(cSub)
+            setTextColor(cText)
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            background = rounded(cSurface, 28, 0, 0)
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setOnEditorActionListener { _, _, _ -> hideKeyboard(); go(text.toString()); true }
+        }
+        box.addView(search, LinearLayout.LayoutParams(MP, WC).apply { bottomMargin = dp(16) })
+
+        // Atalhos = favoritos (4 por linha) + botão de adicionar.
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cSurface, 24, 0, 0)
+            setPadding(dp(8), dp(12), dp(8), dp(8))
+        }
+        val cells = ArrayList<View>()
+        favs.forEach { f -> cells.add(shortcut(f.name, false, { go(f.url) }, { manageFav(f) })) }
+        cells.add(shortcut("Adicionar", true, { addFavDialog() }, null))
+        cells.chunked(4).forEach { rowCells ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowCells.forEach { row.addView(it, LinearLayout.LayoutParams(0, WC, 1f)) }
+            repeat(4 - rowCells.size) { row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f)) }
+            card.addView(row)
+        }
+        box.addView(card, LinearLayout.LayoutParams(MP, WC))
+
+        // Recentes: as últimas páginas visitadas.
+        if (recents.isNotEmpty()) {
+            val rc = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(cSurface, 24, 0, 0)
+                setPadding(dp(16), dp(12), dp(16), dp(8))
+            }
+            rc.addView(TextView(this).apply {
+                text = "Continuar de onde parou"
+                textSize = 14f
+                setTextColor(cSub)
+                setPadding(0, 0, 0, dp(6))
+            })
+            recents.take(6).forEach { r ->
+                val name = r.name.ifEmpty { hostOf(r.url) }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(8), 0, dp(8))
+                    setOnClickListener { go(r.url) }
+                }
+                row.addView(dot(name, 32), LinearLayout.LayoutParams(dp(32), dp(32)))
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, 0, 0) }
+                col.addView(TextView(this).apply {
+                    text = name
+                    textSize = 14f
+                    maxLines = 1
+                    setTextColor(cText)
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                col.addView(TextView(this).apply {
+                    text = hostOf(r.url)
+                    textSize = 11f
+                    maxLines = 1
+                    setTextColor(cSub)
+                })
+                row.addView(col, LinearLayout.LayoutParams(0, WC, 1f))
+                rc.addView(row)
+            }
+            box.addView(rc, LinearLayout.LayoutParams(MP, WC).apply { topMargin = dp(16) })
+        }
+        ntp.removeAllViews()
+        ntp.addView(box)
+    }
+
+    // ---------- abas ----------
     private fun tabName(t: Tab): String =
-        t.title.ifEmpty { hostOf(t.web.url ?: t.pending).ifEmpty { "Nova aba" } }
+        if (t.home) "Nova aba" else t.title.ifEmpty { hostOf(t.web.url ?: t.pending).ifEmpty { "Nova aba" } }
 
     /** Cria a aba (sem carregar nada). [from] é a aba de onde ela veio: ao fechar, volta para ela. */
     private fun addTab(from: Tab?): Tab {
@@ -714,12 +936,8 @@ class BrowserActivity : Activity() {
         t.opener = from
         setupTab(t)
         t.web.visibility = View.GONE
-        holder.addView(
-            t.web,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-        t.chip = makeChip(t)
-        tabStrip.addView(t.chip)
+        // Índice 0: o WebView fica POR BAIXO da página inicial.
+        holder.addView(t.web, 0, FrameLayout.LayoutParams(MP, MP))
         tabs.add(t)
         renderTabs()
         return t
@@ -734,10 +952,16 @@ class BrowserActivity : Activity() {
         return t
     }
 
-    private fun newTab() { openTab(homeUrl(), true, null) }
+    /** Aba nova com a página inicial (atalhos), como o Chrome. */
+    private fun newTab() {
+        val t = openTab(null, true, null) ?: return
+        t.home = true
+        updateHome()
+    }
 
     private fun select(i: Int) {
         if (i !in tabs.indices) return
+        tabs.getOrNull(curIdx)?.let { capture(it) } // guarda a miniatura da aba que está saindo
         curIdx = i
         tabs.forEachIndexed { k, t -> t.web.visibility = if (k == i) View.VISIBLE else View.GONE }
         val t = tabs[i]
@@ -746,22 +970,24 @@ class BrowserActivity : Activity() {
             t.pending = null
             t.web.loadUrl(p)
         }
-        bar.setText(p ?: t.web.url ?: "") // trocar de aba é ação sua: o endereço mostrado acompanha
+        updateHome()
+        if (!t.home) bar.setText(p ?: t.web.url ?: "") // trocar de aba é ação sua: o endereço mostrado acompanha
         refreshSend()
         renderTabs()
         updateStar()
-        tabScroll.post { tabScroll.smoothScrollTo(t.chip.left, 0) }
     }
 
     private fun closeTab(t: Tab) {
         val i = tabs.indexOf(t)
         if (i < 0) return
         if (tabs.size == 1) { // a última aba não fecha: volta para a página inicial
-            t.web.loadUrl(homeUrl())
+            t.web.stopLoading()
+            t.home = true
+            updateHome()
+            renderTabs()
             say("Esta é a única aba: voltei para a página inicial.")
             return
         }
-        tabStrip.removeView(t.chip)
         holder.removeView(t.web)
         t.web.stopLoading()
         t.web.destroy()
@@ -776,59 +1002,170 @@ class BrowserActivity : Activity() {
         select(curIdx)
     }
 
-    private fun makeChip(t: Tab): LinearLayout {
-        val title = TextView(this).apply {
-            textSize = 12f
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            maxWidth = dp(120)
-            setPadding(dp(10), dp(8), dp(4), dp(8))
-            setOnClickListener { select(tabs.indexOf(t)) }
-        }
-        val x = TextView(this).apply {
-            text = "×"
-            textSize = 16f
-            setPadding(dp(8), dp(4), dp(10), dp(4))
-            setOnClickListener { closeTab(t) }
-        }
-        t.chipTitle = title
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(title)
-            addView(x)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(4) }
-        }
-    }
-
     private fun renderTabs() {
-        tabs.forEachIndexed { i, t ->
-            val active = i == curIdx
-            t.chip.setBackgroundColor(if (active) 0xFFCFE0FF.toInt() else 0xFFEAEAEA.toInt())
-            t.chipTitle.text = tabName(t)
-            t.chipTitle.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        tabCountBtn.text = tabs.size.toString()
+        if (switcher.visibility == View.VISIBLE) buildSwitcher()
+    }
+
+    // ---------- grade de abas (como o Chrome) ----------
+    /** Foto reduzida da aba, para o cartão da grade. */
+    private fun snapshot(v: View): Bitmap? {
+        if (v.width <= 0 || v.height <= 0) return null
+        return try {
+            val bmp = Bitmap.createBitmap(320, 360, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            c.drawColor(Color.WHITE)
+            val s = 320f / v.width
+            c.scale(s, s)
+            v.draw(c)
+            bmp
+        } catch (e: Exception) {
+            null
+        } catch (e: OutOfMemoryError) {
+            null
         }
     }
 
-    private fun showTabs() {
-        val names = tabs.mapIndexed { i, t -> (if (i == curIdx) "● " else "") + tabName(t) }
+    private fun capture(t: Tab) {
+        val v: View = if (t.home) ntp else t.web
+        if (!v.isShown) return // aba escondida: não sobrescreve a miniatura boa
+        t.thumb = snapshot(v) ?: t.thumb
+    }
+
+    private fun buildSwitcherShell(pad: Int) {
+        switcherCount = TextView(this).apply {
+            textSize = 16f
+            setTypeface(Typeface.DEFAULT_BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(cText)
+        }
+        val plus = TextView(this).apply {
+            text = "+"
+            textSize = 26f
+            gravity = Gravity.CENTER
+            setTextColor(if (night) 0xFF062E6F.toInt() else Color.WHITE)
+            background = rounded(cAccent, 14, 0, 0)
+            setOnClickListener { closeSwitcher(); newTab() }
+        }
+        val topBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        topBar.addView(plus, LinearLayout.LayoutParams(dp(48), dp(48)))
+        topBar.addView(switcherCount, LinearLayout.LayoutParams(0, WC, 1f))
+        topBar.addView(barButton("⋮") { switcherMenu() })
+
+        switchSearch = EditText(this).apply {
+            hint = "Pesquise nas abas"
+            setHintTextColor(cSub)
+            setTextColor(cText)
+            setSingleLine()
+            background = rounded(cSurface, 24, 0, 0)
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+        }
+        switchSearch.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                switcherFilter = s?.toString() ?: ""
+                if (switcher.visibility == View.VISIBLE) buildSwitcher()
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        switcherGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            addView(topBar, LinearLayout.LayoutParams(MP, WC))
+            addView(switchSearch, LinearLayout.LayoutParams(MP, WC).apply { topMargin = dp(8); bottomMargin = dp(8) })
+            addView(ScrollView(this@BrowserActivity).apply { addView(switcherGrid) }, LinearLayout.LayoutParams(MP, 0, 1f))
+        }
+        switcher = FrameLayout(this).apply {
+            setBackgroundColor(cBg)
+            visibility = View.GONE
+            isClickable = true // não deixa o toque passar para a tela de baixo
+            addView(col, FrameLayout.LayoutParams(MP, MP))
+        }
+    }
+
+    private fun openSwitcher() {
+        hideKeyboard()
+        tabs.getOrNull(curIdx)?.let { capture(it) }
+        switcherFilter = ""
+        switchSearch.setText("")
+        switcher.visibility = View.VISIBLE
+        buildSwitcher()
+    }
+
+    private fun closeSwitcher() { switcher.visibility = View.GONE }
+
+    private fun switcherMenu() {
+        val items = listOf(
+            Item("Fechar todas as abas") {
+                repeat(tabs.size - 1) { closeTab(tabs.last()) }
+                closeTab(tabs[0]) // a última vira a página inicial
+                buildSwitcher()
+            },
+            Item("Voltar") { closeSwitcher() }
+        )
         AlertDialog.Builder(this)
-            .setTitle("Abas (${tabs.size})")
-            .setItems(names.toTypedArray()) { _, i -> select(i) }
-            .setNeutralButton("Nova aba") { _, _ -> newTab() }
-            .setNegativeButton("Fechar", null)
+            .setItems(items.map { it.label }.toTypedArray()) { _, i -> items[i].run() }
             .show()
     }
 
-    /** Botão simples da barra (+ e ☆). */
-    private fun barButton(label: String, onClick: () -> Unit) = TextView(this).apply {
-        text = label
-        textSize = 18f
-        gravity = Gravity.CENTER
-        setPadding(dp(12), dp(6), dp(12), dp(6))
-        setOnClickListener { onClick() }
+    private fun buildSwitcher() {
+        switcherCount.text = "${tabs.size} " + (if (tabs.size == 1) "aba" else "abas")
+        switcherGrid.removeAllViews()
+        val q = switcherFilter.trim().lowercase()
+        val list = tabs.filter {
+            q.isEmpty() || tabName(it).lowercase().contains(q) || (it.web.url ?: "").lowercase().contains(q)
+        }
+        if (list.isEmpty()) {
+            switcherGrid.addView(TextView(this).apply {
+                text = "Nenhuma aba encontrada"
+                setTextColor(cSub)
+                setPadding(dp(16), dp(24), dp(16), dp(24))
+            })
+            return
+        }
+        list.chunked(2).forEach { pair ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            pair.forEach { row.addView(tabCard(it), LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(5), dp(5), dp(5), dp(5)) }) }
+            if (pair.size == 1) row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            switcherGrid.addView(row)
+        }
+    }
+
+    private fun tabCard(t: Tab): View {
+        val active = t === tabs.getOrNull(curIdx)
+        val name = tabName(t)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(if (active) cCardActive else cSurface, 16, cAccent, if (active) 2 else 0)
+            setPadding(dp(8), dp(6), dp(8), dp(8))
+            setOnClickListener { select(tabs.indexOf(t)); closeSwitcher() }
+        }
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(dot(name, 20), LinearLayout.LayoutParams(dp(20), dp(20)))
+        head.addView(TextView(this).apply {
+            text = name
+            textSize = 13f
+            maxLines = 1
+            setTextColor(cText)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(4), 0)
+        }, LinearLayout.LayoutParams(0, WC, 1f))
+        head.addView(TextView(this).apply {
+            text = "×"
+            textSize = 22f
+            setTextColor(cText)
+            setPadding(dp(10), dp(2), dp(4), dp(2))
+            setOnClickListener { closeTab(t); if (switcher.visibility == View.VISIBLE) buildSwitcher() }
+        })
+        card.addView(head, LinearLayout.LayoutParams(MP, WC))
+        val img = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setBackgroundColor(cBg)
+            t.thumb?.let { setImageBitmap(it) }
+        }
+        card.addView(img, LinearLayout.LayoutParams(MP, dp(190)).apply { topMargin = dp(6) })
+        return card
     }
 
     // ---------- favoritos ----------
@@ -855,40 +1192,95 @@ class BrowserActivity : Activity() {
     private fun favOf(u: String?): Fav? = favs.firstOrNull { sameUrl(it.url, u) }
 
     private fun updateStar() {
-        starBtn.text = if (favOf(web.url) != null) "★" else "☆"
+        starBtn.text = if (!cur.home && favOf(web.url) != null) "★" else "☆"
+        starBtn.visibility = if (cur.home) View.INVISIBLE else View.VISIBLE
     }
 
+    /** Os favoritos aparecem como atalhos na página inicial. */
     private fun renderFavs() {
-        favStrip.removeAllViews()
-        if (favs.isEmpty()) {
-            favStrip.addView(TextView(this).apply {
-                text = "Sem favoritos: toque em ☆ para salvar o site"
-                textSize = 12f
-            })
-        }
-        for (f in favs) {
-            favStrip.addView(TextView(this).apply {
-                text = f.name
-                textSize = 12f
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = dp(120)
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                setBackgroundColor(0xFFEAEAEA.toInt())
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(4) }
-                setOnClickListener { go(f.url) }          // toque: abre direto
-                setOnLongClickListener { manageFav(f); true } // segurar: abrir em nova aba, renomear, remover
-            })
-        }
+        buildNtp()
         updateStar()
+    }
+
+    private fun addFavDialog() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
+        val n = EditText(this).apply { hint = "Nome"; setSingleLine() }
+        val u = EditText(this).apply {
+            hint = "Endereço (ex.: youtube.com)"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        box.addView(n)
+        box.addView(u)
+        AlertDialog.Builder(this)
+            .setTitle("Novo atalho")
+            .setView(box)
+            .setPositiveButton("Salvar") { _, _ ->
+                val raw = u.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    val url = if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(raw)) raw else "https://$raw"
+                    favs.add(Fav(n.text.toString().trim().ifEmpty { hostOf(url) }, url))
+                    saveFavs()
+                    renderFavs()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // ---------- recentes ----------
+    private fun loadRecents() {
+        recents.clear()
+        try {
+            val a = JSONArray(prefs.getString("recent", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                recents.add(Fav(o.getString("n"), o.getString("u")))
+            }
+        } catch (e: Exception) { }
+    }
+
+    private fun saveRecents() {
+        val a = JSONArray()
+        recents.forEach { a.put(JSONObject().put("n", it.name).put("u", it.url)) }
+        prefs.edit().putString("recent", a.toString()).apply()
+    }
+
+    private fun noteRecent(url: String) {
+        if (!url.startsWith("http") || isAd(url)) return
+        val i = recents.indexOfFirst { sameUrl(it.url, url) }
+        val item = if (i >= 0) recents.removeAt(i) else Fav("", url)
+        recents.add(0, item)
+        while (recents.size > 50) recents.removeAt(recents.size - 1)
+        saveRecents()
+    }
+
+    /** Histórico: as últimas 50 páginas, da mais nova para a mais antiga. */
+    private fun showHistory() {
+        if (recents.isEmpty()) { say("Histórico vazio."); return }
+        AlertDialog.Builder(this)
+            .setTitle("Histórico")
+            .setItems(recents.map { it.name.ifEmpty { hostOf(it.url) } + "\n" + hostOf(it.url) }.toTypedArray()) { _, i ->
+                go(recents[i].url)
+            }
+            .setNeutralButton("Limpar") { _, _ ->
+                recents.clear(); saveRecents(); buildNtp(); say("Histórico apagado.")
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun recentTitle(url: String?, title: String?) {
+        if (url == null || title.isNullOrEmpty()) return
+        recents.firstOrNull { sameUrl(it.url, url) }?.let {
+            if (it.name != title) { it.name = title; saveRecents() }
+        }
     }
 
     /** ☆: salva a página aberta; ★ (já salva): abre as opções dela. */
     private fun toggleFav() {
         val u = web.url
-        if (u == null || !u.startsWith("http")) { say("Abra um site antes de salvar nos favoritos."); return }
+        if (cur.home || u == null || !u.startsWith("http")) { say("Abra um site antes de salvar nos favoritos."); return }
         val old = favOf(u)
         if (old != null) { manageFav(old); return }
         askName("Salvar nos favoritos", tabName(cur).take(30)) { name ->

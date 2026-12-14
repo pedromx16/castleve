@@ -12,9 +12,11 @@ App Android sem dependências externas, com duas funções:
    - **Conversor no PC** (opcional, pasta `conversor_pc`): quando a TV recusa o formato, o PC converte para H.264+AAC e a TV toca de lá; também manda o cookie/Referer que o site pede. Veja `conversor_pc/LEIA-ME.md`.
    - **Conversão no próprio celular** (sem PC): se não houver PC configurado, o celular converte sozinho num serviço com notificação "Parar". HLS (.m3u8 com pedaços .ts) só é repassado como um fluxo TS, sem recodificar. Outros formatos (webm, mkv, etc.) são decodificados e recodificados em H.264+AAC pelo codificador do aparelho.
    - **A lista mostra o que a TV aceita**: o app lê os formatos que a própria TV declara (DLNA GetProtocolInfo) e marca cada vídeo com ✓ (a TV toca), ⟳ (a TV não toca, dá para converter), ✗ ou ?. Ao tocar num vídeo que a TV não suporta, pergunta "Deseja converter?" (modo configurável em Ajustes: nunca / perguntar / sempre / automático).
-   - **Abas** (leves, como num navegador comum): barra de abas sob o endereço (toque troca, "×" fecha; máximo 8). Menu ☰ > Nova aba / Abas abertas / Fechar esta aba. Links que abrem em nova janela viram uma aba; ao fechar, volta para a aba de origem.
-   - **Favoritos**: a estrela ☆/★ ao lado do endereço salva o site; a barra de favoritos abre o site **direto** com um toque. Toque longo no favorito: abrir, abrir em nova aba, renomear, remover.
-   - **Girar a tela não perde nada**: o navegador não é mais recriado ao girar (abas, página e busca continuam). Na horizontal as barras de abas e favoritos se escondem para dar espaço ao vídeo.
+   - **Visual estilo Chrome** (claro ou escuro, conforme o tema do celular): barra de cima com [⌂ início] [endereço ☆] [nº de abas] [⋮ menu].
+   - **Abas**: toque no quadradinho com o número para abrir a **grade de abas** (miniaturas, × para fechar, **+** para nova aba, busca "Pesquise nas abas", ⋮ > Fechar todas). Máximo 8. Links que abrem em nova janela viram uma aba; ao fechar, volta para a aba de origem.
+   - **Página inicial** (aba nova ou ⌂): campo de busca, **atalhos** (seus favoritos, 4 por linha; toque abre, segurar abre as opções; "+" adiciona) e **Continuar de onde parou** (últimas páginas). O menu ⋮ tem **Histórico** (50 páginas, com Limpar).
+   - **Favoritos**: a estrela ☆/★ no endereço salva o site e ele vira atalho na página inicial.
+   - **Girar a tela não perde nada**: o navegador não é recriado ao girar (abas, página e busca continuam).
    - **Bloqueio de anúncios**: lista maior de redes de anúncio/popunder (por domínio), regras para `ads.`/`adserver.`, e esconde faixas de anúncio na página. Anúncios conhecidos são bloqueados; um pop-up de outro site que passar abre **em aba própria**, na frente: toque em × (ou no botão Voltar do celular) e você volta para a sua página. Pode desligar em Ajustes.
    - Também: escolha do buscador e "site de computador".
 
