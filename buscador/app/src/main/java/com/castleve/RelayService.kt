@@ -146,7 +146,8 @@ class RelayService : Service() {
                 Dlna.play(t, mine, "video/mp2t", "00")
             }
         } catch (e: Exception) {
-            throw Exception("A TV recusou o endereço do celular ($mine): ${e.message}. Celular e TV estão no mesmo Wi-Fi, sem isolamento de aparelhos no roteador?")
+            val dica = if (e.message?.contains("716") == true) " Confira se celular e TV estão no mesmo Wi-Fi e se o roteador não isola os aparelhos." else ""
+            throw Exception("${e.message} (endereço enviado: $mine).$dica")
         }
         Bus.say("A TV aceitou o fluxo. Aguarde alguns segundos.")
         monitor(t)
@@ -162,16 +163,18 @@ class RelayService : Service() {
             if (!running) return
             val st = try { Dlna.state(t) } catch (e: Exception) { "?" }
             val stopped = st == "STOPPED" || st == "NO_MEDIA_PRESENT"
-            bad = if (everConnected && stopped) bad + 1 else 0
+            // A Samsung antiga às vezes diz STOPPED mesmo tocando. Só desisto se, além disso, a TV
+            // não mantém nenhuma conexão aberta comigo por ~30 s (conexão aberta = ainda está lendo).
+            bad = if (everConnected && stopped && socks.isEmpty()) bad + 1 else 0
             if (finished && finishedAt == 0L) finishedAt = System.currentTimeMillis()
             when {
                 !everConnected && System.currentTimeMillis() - t0 > 40000 -> {
                     Bus.say("A TV não buscou o vídeo em 40 s. Confira se celular e TV estão no mesmo Wi-Fi.")
                     stopAll(); return
                 }
-                bad >= 2 -> {
+                bad >= 10 -> {
                     Bus.say("A TV parou de tocar (estado: $st)." + if (lastNote.isNotEmpty()) " Último aviso: $lastNote" else "")
-                    stopAll(); return
+                    stopAll(stopTv = false); return
                 }
                 finished && System.currentTimeMillis() - finishedAt > 90000 -> {
                     stopAll(); return
@@ -204,11 +207,12 @@ class RelayService : Service() {
                 if (l.startsWith("Range:", ignoreCase = true)) range = l.substringAfter(':').trim()
             }
             val head = first.startsWith("HEAD")
+            Bus.log("TV pediu: ${first.take(60)}  Range=${range ?: "-"}")
             val o = c.getOutputStream()
             if (kind == "proxy") {
                 everConnected = true
                 try {
-                    Passthrough.serve(url, headers, mime, head, range, o, { running }) { note(it) }
+                    Passthrough.serve(url, headers, mime, head, range, o, { running }, { note(it) }, { Bus.log(it) })
                 } catch (e: Exception) {
                     if (running) Bus.say("Repasse parou: ${e.message ?: e.javaClass.simpleName}")
                 }
@@ -269,8 +273,8 @@ class RelayService : Service() {
         if (was && stopTv && t != null) thread { try { Dlna.stop(t) } catch (e: Exception) { } }
     }
 
-    private fun stopAll() {
-        cleanup(stopTv = true)
+    private fun stopAll(stopTv: Boolean = true) {
+        cleanup(stopTv = stopTv)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

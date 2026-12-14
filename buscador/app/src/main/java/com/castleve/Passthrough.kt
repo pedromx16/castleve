@@ -51,6 +51,7 @@ object Passthrough {
         url: String, headers: Map<String, String>, mime: String,
         head: Boolean, range: String?, o: OutputStream, alive: () -> Boolean,
         note: (String) -> Unit = {},
+        log: (String) -> Unit = {},
     ) {
         if (head) { answerHead(url, headers, mime, o); return }
         val (rs, re) = parseRange(range)
@@ -69,6 +70,8 @@ object Passthrough {
         if (code >= 400) { cur.disconnect(); return }
 
         val total = cur.getHeaderField("Content-Length")?.toLongOrNull() ?: -1L
+        log("origem: HTTP $code, ${cur.contentType}, tamanho=${if (total >= 0) "${total / 1024} KB" else "?"}, " +
+            "Content-Range=${cur.getHeaderField("Content-Range") ?: "-"}, pediu Range=${range ?: "(nenhum)"}")
         // posição do arquivo em que o corpo desta resposta começa
         val base = if (code == 206) rs else 0L
         var sent = 0L
@@ -84,7 +87,12 @@ object Passthrough {
                     n = -2
                 }
                 if (n > 0) {
-                    o.write(buf, 0, n)
+                    try {
+                        o.write(buf, 0, n)
+                    } catch (e: java.io.IOException) {
+                        log("a TV fechou esta conexão aos ${sent / 1024} KB (${e.message})")
+                        throw e
+                    }
                     sent += n
                     if (sent - lastNote >= 25L * 1024 * 1024) {
                         lastNote = sent
@@ -127,6 +135,7 @@ object Passthrough {
                 }
             }
         } finally {
+            log("fim desta conexão: ${sent / 1024} KB enviados")
             try { cur.disconnect() } catch (e: Exception) { }
         }
     }

@@ -105,6 +105,7 @@ class BrowserActivity : Activity() {
         row2.addView(small("Recarregar", 1f) { web.reload() })
         row2.addView(small("TV", 1f) { pickTv() })
         row2.addView(small("Ajustes", 1f) { settingsDialog() })
+        row2.addView(small("Log", 1f) { showLog() })
 
         status = TextView(this).apply { textSize = 12f }
         web = WebView(this)
@@ -573,9 +574,13 @@ class BrowserActivity : Activity() {
         try {
             Dlna.play(job.t, job.m.url)
         } catch (e: Exception) {
+            if (e.message?.contains("não respondeu") == true) {
+                say(e.message ?: "A TV não respondeu.")
+                return
+            }
             // Ex.: erro 716 da Samsung antiga: não alcança o link (https, link longo, site que exige cabeçalhos).
             // O celular busca o arquivo e entrega à TV em http simples.
-            say("A TV recusou o link (${e.message}). Repassando em http pelo celular...")
+            say("${e.message}. Repassando em http pelo celular...")
             passthrough(job, mode)
             return
         }
@@ -704,6 +709,20 @@ class BrowserActivity : Activity() {
     }
 
     private fun tvText() = tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida."
+
+    private fun showLog() {
+        val tvv = TextView(this).apply {
+            text = Bus.dump().ifEmpty { "(vazio: envie um vídeo para a TV e abra de novo)" }
+            textSize = 11f
+            setTextIsSelectable(true)
+            setPadding(24, 16, 24, 16)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Log do envio")
+            .setView(ScrollView(this).apply { addView(tvv) })
+            .setPositiveButton("Fechar", null)
+            .show()
+    }
 
     // ---------- helpers ----------
     private fun say(msg: String) { ui.post { status.text = msg } }

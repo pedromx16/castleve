@@ -47,7 +47,19 @@ object Bus {
     /** Ganho do som enviado (0.0 a 1.0), usado quando a TV não deixa mudar o volume por rede. */
     @Volatile var gain = 1.0f
     @Volatile var onSay: ((String) -> Unit)? = null
-    fun say(msg: String) { onSay?.invoke(msg) }
+    fun say(msg: String) { log(msg); onSay?.invoke(msg) }
+
+    private val lines = java.util.ArrayDeque<String>()
+
+    /** Guarda as últimas linhas para a tela "Log" (diagnóstico), sem mostrar na barra de status. */
+    fun log(msg: String) {
+        synchronized(lines) {
+            lines.addLast(java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + "  " + msg)
+            while (lines.size > 80) lines.removeFirst()
+        }
+    }
+
+    fun dump(): String = synchronized(lines) { lines.joinToString("\n") }
 }
 
 class MirrorService : Service() {

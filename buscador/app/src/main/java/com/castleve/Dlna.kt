@@ -120,21 +120,58 @@ object Dlna {
         val text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
         if (code >= 400) {
             val err = Regex("<errorCode>(.*?)</errorCode>").find(text)?.groupValues?.get(1) ?: ""
-            throw Exception("A TV recusou (HTTP $code $err)")
+            val desc = Regex("<errorDescription>(.*?)</errorDescription>").find(text)?.groupValues?.get(1) ?: ""
+            throw TvError(code, err, desc)
         }
         return text
     }
+
+    /** Recusa da TV, com o código UPnP e a descrição que ela mandou. */
+    class TvError(val http: Int, val upnp: String, val desc: String) : Exception("HTTP $http $upnp $desc")
+
+    private fun actionName(a: String) = when (a) {
+        "SetAVTransportURI" -> "abrir o link"
+        "Play" -> "começar a tocar"
+        "Stop" -> "parar"
+        "Pause" -> "pausar"
+        "GetTransportInfo" -> "informar o estado"
+        else -> a
+    }
+
+    /** Traduz o código de erro UPnP/DLNA para uma frase que diz o motivo e o que costuma resolver. */
+    private fun reason(code: String): String = when (code) {
+        "716" -> "a TV não conseguiu abrir esse endereço (link https, bloqueado, expirado ou que ela não alcança)"
+        "714" -> "a TV não aceita esse tipo de arquivo (formato)"
+        "704", "709" -> "a TV não toca esse formato de vídeo"
+        "715" -> "a TV está ocupada com outro conteúdo"
+        "701", "705" -> "a TV não pode trocar de conteúdo agora (ainda tocando outra coisa ou travada)"
+        "702" -> "a TV não recebeu conteúdo para tocar"
+        "703" -> "a TV não conseguiu ler o arquivo"
+        "718" -> "a TV não reconheceu a sessão de reprodução"
+        "719", "720", "721" -> "a TV bloqueou o conteúdo por proteção (DRM/licença)"
+        "401", "402", "501", "600", "602" -> "a TV não entendeu o pedido (incompatibilidade do aparelho)"
+        "" -> "a TV não disse o motivo"
+        else -> "a TV devolveu um erro que não conheço"
+    }
+
+    private fun friendly(action: String, e: TvError): String =
+        "A TV recusou ao ${actionName(action)}: ${reason(e.upnp)} " +
+            "[erro ${e.upnp.ifEmpty { "?" }}${if (e.desc.isNotEmpty()) " " + e.desc else ""}, HTTP ${e.http}]"
 
     private fun soap(tv: Tv, action: String, args: String, svc: String = AVT, url: String = tv.avt): String {
         val body = "<?xml version=\"1.0\"?>" +
             "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" " +
             "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">" +
             "<s:Body><u:$action xmlns:u=\"$svc\">$args</u:$action></s:Body></s:Envelope>"
-        return http(
-            url, body,
-            mapOf("Content-Type" to "text/xml; charset=\"utf-8\"", "SOAPACTION" to "\"$svc#$action\""),
-            10000
-        )
+        try {
+            return http(
+                url, body,
+                mapOf("Content-Type" to "text/xml; charset=\"utf-8\"", "SOAPACTION" to "\"$svc#$action\""),
+                10000
+            )
+        } catch (e: TvError) {
+            throw Exception(friendly(action, e))
+        }
     }
 
     private const val ID0 = "<InstanceID>0</InstanceID>"
@@ -150,7 +187,11 @@ object Dlna {
             )
         }
         try {
-            setUri()
+            retryConnect { setUri() }
+        } catch (e: java.net.ConnectException) {
+            throw Exception("A TV não respondeu em ${tv.ip} (está ligada, não em espera, e no mesmo Wi-Fi?)")
+        } catch (e: java.net.SocketTimeoutException) {
+            throw Exception("A TV não respondeu em ${tv.ip} (está ligada, não em espera, e no mesmo Wi-Fi?)")
         } catch (e: Exception) {
             // TV ainda presa na sessão anterior (erro 701/500): para, espera e tenta de novo.
             try { stop(tv) } catch (x: Exception) { }
@@ -164,6 +205,22 @@ object Dlna {
             Thread.sleep(2000)
             soap(tv, "Play", "$ID0<Speed>1</Speed>")
         }
+    }
+
+    /** A TV às vezes demora a atender logo depois de acordar: tenta de novo antes de desistir. */
+    private fun <T> retryConnect(block: () -> T): T {
+        var last: Exception? = null
+        repeat(3) { i ->
+            try {
+                return block()
+            } catch (e: java.net.ConnectException) {
+                last = e
+            } catch (e: java.net.SocketTimeoutException) {
+                last = e
+            }
+            if (i < 2) Thread.sleep(2500)
+        }
+        throw last!!
     }
 
     /** Volume da própria TV (0 a 100), separado do volume do celular. Precisa de TV com RenderingControl. */
