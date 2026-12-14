@@ -17,7 +17,7 @@ App Android sem dependências externas, com duas funções:
    - **Página inicial** (aba nova ou ⌂): campo de busca, **atalhos** (seus favoritos, 4 por linha; toque abre, segurar abre as opções; "+" adiciona) e **Continuar de onde parou** (últimas páginas). O menu ⋮ tem **Histórico** (50 páginas, com Limpar).
    - **Favoritos**: a estrela ☆/★ no endereço salva o site e ele vira atalho na página inicial.
    - **Girar a tela não perde nada**: o navegador não é recriado ao girar (abas, página e busca continuam).
-   - **Bloqueio de anúncios**: lista maior de redes de anúncio/popunder (por domínio), regras para `ads.`/`adserver.`, e esconde faixas de anúncio na página. Anúncios conhecidos são bloqueados; um pop-up de outro site que passar abre **em aba própria**, na frente: toque em × (ou no botão Voltar do celular) e você volta para a sua página. Pode desligar em Ajustes.
+   - **Bloqueio de anúncios**: lista maior de redes de anúncio/popunder (por domínio), regras para `ads.`/`adserver.`, e esconde faixas de anúncio na página. Anúncios conhecidos são bloqueados (por nome de site e por formato de endereço, ex.: `afu.php?zoneid=`); um toque na página que tenta trocar **a aba inteira** por outro site (sem ser um link para ele) também abre em aba própria; um pop-up de outro site que passar abre **em aba própria**, na frente: toque em × (ou no botão Voltar do celular) e você volta para a sua página. Pode desligar em Ajustes.
    - Também: escolha do buscador e "site de computador".
 
 A TV pode ser achada na rede ("Procurar TVs") ou pelo **IP** digitado ("Usar este IP").

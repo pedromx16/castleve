@@ -529,6 +529,23 @@ class BrowserActivity : Activity() {
                     val dest = r.url.host ?: ""
                     if (from.isNotEmpty() && site(from) != site(dest)) { countBlocked("redirecionamento", to); return true }
                 }
+                // Anúncio "na mesma aba": um toque na página (um "play" falso, uma faixa invisível) faz o
+                // script mudar a aba inteira para outro site. Se o toque NÃO foi num link para esse site,
+                // abre em aba própria (como o pop-up) e a sua página continua onde estava.
+                if (adblock && r.isForMainFrame && r.hasGesture() && !r.isRedirect) {
+                    val from = hostOf(v.url)
+                    val dest = r.url.host ?: ""
+                    if (from.isNotEmpty() && dest.isNotEmpty() && site(from) != site(dest)) {
+                        val hit = v.hitTestResult
+                        val tappedLink = (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                            hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) &&
+                            site(hostOf(hit.extra)) == site(dest)
+                        if (!tappedLink) {
+                            ui.post { popup(t, to, null) }
+                            return true
+                        }
+                    }
+                }
                 return false
             }
 

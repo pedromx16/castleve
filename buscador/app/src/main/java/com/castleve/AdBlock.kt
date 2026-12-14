@@ -27,7 +27,12 @@ object AdBlock {
         "magsrv.com", "highperformanceformat.com", "profitablegatecpm.com", "effectivegatecpm.com",
         "ero-advertising.com", "trafficfactory.biz", "adsafeprotected.com", "doubleverify.com",
         "serving-sys.com", "adroll.com", "quantserve.com", "scorecardresearch.com",
+        // redirecionadores de anúncio/afiliado vistos em páginas de filmes
+        "inkvm.com", "1wpyak.life", "r1waeli.com",
     )
+
+    /** Endereços de anúncio pelo formato (ex.: "afu.php?zoneid=123"), mesmo em sites que não estão na lista. */
+    private val adUrl = Regex("""[?&]zoneid=\d+|/afu\.php|popunder|/adserve""", RegexOption.IGNORE_CASE)
 
     /** "ads.exemplo.com", "adserver.exemplo.com.br"... (precisa de pelo menos 3 partes no nome). */
     private val labels = setOf("ads", "ad", "adserver", "adservice", "adserving", "banners", "popunder")
@@ -48,7 +53,7 @@ object AdBlock {
 
     fun isAd(url: String): Boolean {
         val h = try { URL(url).host } catch (e: Exception) { return false }
-        return h != null && isAdHost(h)
+        return (h != null && isAdHost(h)) || adUrl.containsMatchIn(url)
     }
 
     /** Esconde os quadros de anúncio que sobraram na página (o bloqueio de rede já tira a maioria). */
