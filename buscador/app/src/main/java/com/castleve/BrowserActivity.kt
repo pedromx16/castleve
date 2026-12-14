@@ -3,7 +3,9 @@ package com.castleve
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Message
 import android.os.Handler
@@ -21,8 +23,11 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
@@ -32,6 +37,7 @@ import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
+import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.net.InetSocketAddress
@@ -65,8 +71,35 @@ class BrowserActivity : Activity() {
             }
     }
 
+    /** Uma aba: um WebView próprio, com os vídeos que ele achou e o botão (chip) na barra de abas. */
+    private inner class Tab(val web: WebView) {
+        val media = LinkedHashMap<String, Media>()
+        @Volatile var blobSeen = false
+        var title = ""
+        var opener: Tab? = null      // aba de onde esta foi aberta (ao fechar, volta para ela)
+        var pending: String? = null  // endereço a carregar quando a aba for mostrada (aba restaurada)
+        lateinit var chip: LinearLayout
+        lateinit var chipTitle: TextView
+    }
+
+    private class Fav(var name: String, val url: String)
+    private class Item(val label: String, val run: () -> Unit)
+
     private val ui = Handler(Looper.getMainLooper())
-    private lateinit var web: WebView
+    private val tabs = ArrayList<Tab>()
+    private var curIdx = 0
+    private val cur: Tab get() = tabs[curIdx]
+    private val web: WebView get() = cur.web
+    private val maxTabs = 8
+    private val favs = ArrayList<Fav>()
+    private var lastBlockedPopup: String? = null
+    private lateinit var holder: FrameLayout
+    private lateinit var tabStrip: LinearLayout
+    private lateinit var tabScroll: HorizontalScrollView
+    private lateinit var tabRow: LinearLayout
+    private lateinit var favStrip: LinearLayout
+    private lateinit var favRow: LinearLayout
+    private lateinit var starBtn: TextView
     private lateinit var bar: EditText
     private lateinit var status: TextView
     private lateinit var videosBtn: Button
@@ -78,9 +111,7 @@ class BrowserActivity : Activity() {
     private var sink: Set<String> = emptySet()
     private val prefs by lazy { getSharedPreferences("cast", MODE_PRIVATE) }
     private val proxy = LocalProxy()
-    private val media = LinkedHashMap<String, Media>()
     private var tv: Tv? = null
-    private var blobSeen = false
     private var engine = "ddg"
     private var desktop = false
     private var adblock = true
@@ -89,6 +120,7 @@ class BrowserActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         loadSettings()
+        loadFavs()
 
         val pad = (8 * resources.displayMetrics.density).toInt()
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
@@ -100,9 +132,35 @@ class BrowserActivity : Activity() {
             imeOptions = EditorInfo.IME_ACTION_GO
             setOnEditorActionListener { _, _, _ -> go(text.toString()); true }
         }
-        top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        top.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        top.addView(small("Ir") { go(bar.text.toString()) })
+        val addr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        addr.addView(bar, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addr.addView(small("Ir") { go(bar.text.toString()) })
+
+        // Barra de abas: [aba × ][aba × ] ... [+]
+        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(tabStrip)
+        }
+        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        tabRow.addView(tabScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        tabRow.addView(barButton("+") { newTab() })
+
+        // Barra de favoritos: [☆] [site] [site] ...
+        starBtn = barButton("☆") { toggleFav() }
+        favStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val favScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(favStrip)
+        }
+        favRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        favRow.addView(starBtn)
+        favRow.addView(favScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        top.addView(addr)
+        top.addView(tabRow)
+        top.addView(favRow)
 
         status = TextView(this).apply {
             textSize = 11f
@@ -110,7 +168,7 @@ class BrowserActivity : Activity() {
             ellipsize = android.text.TextUtils.TruncateAt.END
             setOnClickListener { showLog() } // toque para ver a mensagem inteira e o histórico
         }
-        web = WebView(this)
+        holder = FrameLayout(this)
 
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bottom.addView(small("☰") { showMenu() })
@@ -119,22 +177,60 @@ class BrowserActivity : Activity() {
 
         root.addView(top)
         root.addView(status)
-        root.addView(web, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(holder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(bottom)
         setContentView(root)
 
-        setupWeb()
+        // Abas: se o Android matou o app e está restaurando, volta com as mesmas abas.
+        val saved = savedInstanceState?.getStringArrayList("tabs")
+        val start = intent?.dataString
+        if (!saved.isNullOrEmpty()) {
+            saved.forEach { u -> addTab(null).pending = u.ifEmpty { homeUrl() } }
+            curIdx = (savedInstanceState?.getInt("cur", 0) ?: 0).coerceIn(0, tabs.size - 1)
+        } else {
+            addTab(null)
+            curIdx = 0
+        }
+        renderFavs()
+        applyBars()
         refreshSend()
         say(tvText())
 
-        val start = intent?.dataString
-        applyNetwork { if (start != null) go(start) else web.loadUrl(homeUrl()) }
+        applyNetwork {
+            if (!saved.isNullOrEmpty()) select(curIdx)
+            else {
+                select(0)
+                if (start != null) go(start) else web.loadUrl(homeUrl())
+            }
+        }
+    }
+
+    // Girar a tela NÃO recria a tela (configChanges no manifesto): as abas e a busca ficam como estão.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyBars()
+    }
+
+    // Se mesmo assim o Android matar o app (pouca memória), guarda os endereços das abas.
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putStringArrayList("tabs", ArrayList(tabs.map { it.web.url ?: it.pending ?: "" }))
+        outState.putInt("cur", curIdx)
+    }
+
+    /** Na horizontal sobra pouco espaço: esconde abas e favoritos (continuam no menu ☰). */
+    private fun applyBars() {
+        val land = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        top.visibility = if (fullscreen) View.GONE else View.VISIBLE
+        tabRow.visibility = if (land) View.GONE else View.VISIBLE
+        favRow.visibility = if (land) View.GONE else View.VISIBLE
+        status.visibility = if (fullscreen) View.GONE else View.VISIBLE
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
-        web.onResume()
+        tabs.forEach { it.web.onResume() }
         Bus.onSay = { say(it) }
         tv = Tv.fromJson(prefs.getString("tv", null))
         say(tvText())
@@ -147,7 +243,7 @@ class BrowserActivity : Activity() {
         resumed = false
         ui.removeCallbacks(poll)
         Bus.onSay = null
-        web.onPause()
+        tabs.forEach { it.web.onPause() }
     }
 
     override fun onDestroy() {
@@ -157,12 +253,18 @@ class BrowserActivity : Activity() {
             try { ProxyController.getInstance().clearProxyOverride(Executor { it.run() }, Runnable { }) } catch (e: Exception) { }
         }
         proxy.stop()
-        web.destroy()
+        holder.removeAllViews()
+        tabs.forEach { it.web.destroy() }
+        tabs.clear()
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (web.canGoBack()) web.goBack() else super.onBackPressed()
+        when {
+            web.canGoBack() -> web.goBack()
+            tabs.size > 1 -> closeTab(cur) // aba aberta por link/pop-up: fecha e volta para a anterior
+            else -> super.onBackPressed()
+        }
     }
 
     // ---------- configurações ----------
@@ -259,7 +361,7 @@ class BrowserActivity : Activity() {
                     .putInt("pcMode", pcSpin.selectedItemPosition)
                     .apply()
                 loadSettings()
-                applyUserAgent()
+                applyUserAgentAll()
                 applyNetwork { web.reload() }
                 say("Ajustes salvos. DNS: ${p.label}")
                 val pc = pcBox.text.toString().trim()
@@ -307,34 +409,51 @@ class BrowserActivity : Activity() {
     }
 
     // ---------- navegador ----------
-    private fun setupWeb() {
-        val s = web.settings
+    /** Configura o WebView de uma aba. Cada aba tem os seus próprios clientes, para os vídeos irem para a aba certa. */
+    private fun setupTab(t: Tab) {
+        val w = t.web
+        val s = w.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.setSupportMultipleWindows(true) // para interceptar pop-ups (onCreateWindow)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        applyUserAgent()
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+        applyUserAgent(w)
 
-        web.setDownloadListener { url, _, _, mime, _ ->
+        w.setDownloadListener { url, _, _, mime, _ ->
             // Link direto de vídeo que o WebView quis baixar: vira item da lista.
             val k = kindOf(url) ?: if (mime?.startsWith("video/") == true) "video" else null
-            if (k != null) addMedia(Media(url, k))
+            if (k != null) addMedia(t, Media(url, k))
             say("Link de arquivo capturado. Veja 'Enviar para a TV'.")
         }
 
-        web.webChromeClient = object : WebChromeClient() {
+        w.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(v: WebView, title: String?) {
+                t.title = title ?: ""
+                renderTabs()
+            }
+
+            // window.close(): só vale para aba aberta por link/pop-up; na aba principal é ignorado.
+            override fun onCloseWindow(window: WebView) {
+                if (t.opener != null) ui.post { closeTab(t) }
+            }
+
             override fun onCreateWindow(v: WebView, dialog: Boolean, userGesture: Boolean, resultMsg: Message): Boolean {
                 if (!userGesture) { countBlocked("pop-up", "(sem toque)"); return false }
-                // Link que abre em outra aba por toque do usuário: pega o endereço e abre na mesma aba,
-                // a não ser que seja de anúncio. Assim nunca sobra uma aba escondida sem como fechar.
+                // O que foi tocado? Se for um link de verdade, o endereço dele vem em hit.extra.
+                // Anúncio costuma abrir por script (um "play" falso), sem ser um link da página.
+                val hit = v.hitTestResult
+                val anchor: String? =
+                    if (hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) hit.extra else null
+                // Primeiro descobre para onde o pop-up vai (WebView temporário) e só então decide.
                 val tmp = WebView(this@BrowserActivity)
                 var done = false
                 fun take(u: String?) {
                     if (done || u.isNullOrEmpty() || u == "about:blank") return
                     done = true
                     ui.post {
-                        if (adblock && isAd(u)) countBlocked("pop-up", u) else web.loadUrl(u)
                         tmp.destroy()
+                        popup(t, u, anchor)
                     }
                 }
                 tmp.webViewClient = object : WebViewClient() {
@@ -343,19 +462,21 @@ class BrowserActivity : Activity() {
                     }
                     override fun onPageStarted(w: WebView, url: String, f: Bitmap?) { take(url); w.stopLoading() }
                 }
+                // Pop-up que nunca chega a ter endereço: não deixa o WebView temporário preso na memória.
+                ui.postDelayed({ if (!done) { done = true; tmp.destroy() } }, 8000)
                 (resultMsg.obj as WebView.WebViewTransport).webView = tmp
                 resultMsg.sendToTarget()
                 return true
             }
         }
 
-        web.webViewClient = object : WebViewClient() {
+        w.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? {
                 val u = r.url.toString()
                 if (adblock && isAd(u)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
-                kindOf(u)?.let { addMedia(Media(u, it)) }
+                kindOf(u)?.let { addMedia(t, Media(u, it)) }
                 return null
             }
 
@@ -374,16 +495,40 @@ class BrowserActivity : Activity() {
             }
 
             override fun onPageStarted(v: WebView, url: String, favicon: Bitmap?) {
-                synchronized(media) { media.clear() }
-                blobSeen = false
-                refreshSend()
+                synchronized(t.media) { t.media.clear() }
+                t.blobSeen = false
+                if (t === tabs.getOrNull(curIdx)) refreshSend()
+            }
+
+            override fun onPageFinished(v: WebView, url: String) {
+                if (adblock) v.evaluateJavascript(AdBlock.HIDE_JS, null)
             }
 
             override fun doUpdateVisitedHistory(v: WebView, url: String, isReload: Boolean) {
-                if (!bar.hasFocus()) bar.setText(url)
-                synchronized(media) { media.values.removeAll { it.kind == "youtube" } }
-                YouTubeDial.videoId(url)?.let { addMedia(Media(url, "youtube", it)) }
-                refreshSend()
+                val isCur = t === tabs.getOrNull(curIdx)
+                if (isCur && !bar.hasFocus()) bar.setText(url)
+                synchronized(t.media) { t.media.values.removeAll { it.kind == "youtube" } }
+                YouTubeDial.videoId(url)?.let { addMedia(t, Media(url, "youtube", it)) }
+                if (isCur) { refreshSend(); updateStar() }
+                renderTabs()
+            }
+        }
+    }
+
+    /** Decide o que fazer com um pop-up (janela nova pedida pela página, com toque do usuário). */
+    private fun popup(from: Tab, u: String, anchor: String?) {
+        if (!tabs.contains(from)) return
+        val to = hostOf(u)
+        if (adblock && isAd(u)) { countBlocked("pop-up", u); return }
+        val tappedLink = anchor != null && site(hostOf(anchor)) == site(to) // o link que você tocou
+        val sameSite = site(hostOf(from.web.url)) == site(to)
+        when {
+            tappedLink || sameSite -> openTab(u, true, from)
+            else -> {
+                // Pop-up de outro site que não é anúncio conhecido: abre em ABA PRÓPRIA, na frente,
+                // como num navegador normal. Feche a aba (×) e você volta para a sua página original.
+                openTab(u, true, from)
+                say("Abriu em outra aba ($to). Toque em × para fechar e voltar.")
             }
         }
     }
@@ -404,12 +549,16 @@ class BrowserActivity : Activity() {
     private val desktopUa =
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private fun applyUserAgent() {
-        val s = web.settings
+    private fun applyUserAgent(w: WebView) {
+        val s = w.settings
         s.userAgentString = if (desktop) desktopUa else null // null = padrão do aparelho
         s.useWideViewPort = desktop
         s.loadWithOverviewMode = desktop
     }
+
+    private fun applyUserAgentAll() = tabs.forEach { applyUserAgent(it.web) }
+
+    private fun hostOf(u: String?): String = try { URL(u ?: "").host ?: "" } catch (e: Exception) { "" }
 
     private fun go(text: String) {
         val t = text.trim()
@@ -435,29 +584,21 @@ class BrowserActivity : Activity() {
         return if (ext == "m4v") "mp4" else ext
     }
 
-    private val adHosts = listOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "adservice.google",
-        "imasdk.googleapis.com", "adsystem.com", "adnxs.com", "taboola.com", "outbrain.com",
-        "popads", "popcash", "propellerads", "exoclick", "juicyads", "trafficjunky", "adsterra",
-        "onclickads", "clickadu", "ad.doubleclick", "pubmatic.com", "rubiconproject.com",
-    )
+    private fun isAd(u: String): Boolean = AdBlock.isAd(u)
 
-    private fun isAd(u: String): Boolean {
-        val h = try { URL(u).host.lowercase() } catch (e: Exception) { return false }
-        return adHosts.any { h.contains(it) }
-    }
-
-    private fun addMedia(m: Media) {
-        val added = synchronized(media) {
-            if (media.containsKey(m.url) || media.size >= 30) false else { media[m.url] = m; true }
+    private fun addMedia(t: Tab, m: Media) {
+        val added = synchronized(t.media) {
+            if (t.media.containsKey(m.url) || t.media.size >= 30) false else { t.media[m.url] = m; true }
         }
-        if (added) ui.post { refreshSend() }
+        // Só atualiza o botão se for a aba que está na tela (roda na tela principal, onde "cur" é seguro).
+        if (added) ui.post { if (t === tabs.getOrNull(curIdx)) refreshSend() }
     }
 
     /** A cada 2,5 s pergunta à página quais <video>/<audio> estão carregados (pega o que a rede não mostrou). */
     private val poll = object : Runnable {
         override fun run() {
-            web.evaluateJavascript(
+            val t = tabs.getOrNull(curIdx)
+            t?.web?.evaluateJavascript(
                 "(function(){var r=[];document.querySelectorAll('video,audio,source').forEach(function(e){" +
                     "var s=e.currentSrc||e.src;if(s)r.push(s)});return JSON.stringify(r)})()"
             ) { res ->
@@ -468,11 +609,11 @@ class BrowserActivity : Activity() {
                         for (i in 0 until arr.length()) {
                             val u = arr.getString(i)
                             when {
-                                u.startsWith("blob:") -> blobSeen = true
-                                u.startsWith("http") && !isAd(u) -> addMedia(Media(u, kindOf(u) ?: "video"))
+                                u.startsWith("blob:") -> t.blobSeen = true
+                                u.startsWith("http") && !isAd(u) -> addMedia(t, Media(u, kindOf(u) ?: "video"))
                             }
                         }
-                        if (blobSeen && synchronized(media) { media.isEmpty() }) {
+                        if (t.blobSeen && synchronized(t.media) { t.media.isEmpty() }) {
                             say("Este player usa blob: (sem link direto). Tente 'Site de computador' ou outra fonte.")
                         }
                     }
@@ -511,7 +652,9 @@ class BrowserActivity : Activity() {
     }
 
     private fun refreshSend() {
-        val list = synchronized(media) { media.values.toList() }.sortedBy { it.rank }
+        val t = tabs.getOrNull(curIdx)
+        val list: List<Media> =
+            if (t == null) emptyList() else synchronized(t.media) { t.media.values.toList() }.sortedBy { it.rank }
         shown = list
         ui.post {
             videosBtn.text = if (list.isEmpty()) "Vídeos (0)" else "Vídeos encontrados (${list.size}) — toque para enviar à TV"
@@ -531,26 +674,273 @@ class BrowserActivity : Activity() {
     }
 
     private fun showMenu() {
-        val items = arrayOf(
-            "Voltar", "Avançar", "Recarregar", "Escolher a TV", "Controle remoto da TV",
-            "Ajustes", "Log / mensagens", if (fullscreen) "Mostrar barra de endereço" else "Tela cheia (esconder barras)",
+        val items = ArrayList<Item>()
+        items.add(Item("Nova aba") { newTab() })
+        items.add(Item("Abas abertas (${tabs.size})") { showTabs() })
+        if (tabs.size > 1) items.add(Item("Fechar esta aba") { closeTab(cur) })
+        items.add(Item("Favoritos") { showFavs() })
+        items.add(Item("Salvar / tirar dos favoritos") { toggleFav() })
+        items.add(Item("Voltar") { if (web.canGoBack()) web.goBack() })
+        items.add(Item("Avançar") { if (web.canGoForward()) web.goForward() })
+        items.add(Item("Recarregar") { web.reload() })
+        lastBlockedPopup?.let { u ->
+            items.add(Item("Abrir pop-up bloqueado (${hostOf(u)})") {
+                lastBlockedPopup = null
+                openTab(u, true, cur)
+            })
+        }
+        items.add(Item("Escolher a TV") { pickTv() })
+        items.add(Item("Controle remoto da TV") { startActivity(Intent(this, RemoteActivity::class.java)) })
+        items.add(Item("Ajustes") { settingsDialog() })
+        items.add(Item("Log / mensagens") { showLog() })
+        items.add(Item(if (fullscreen) "Mostrar barra de endereço" else "Tela cheia (esconder barras)") {
+            fullscreen = !fullscreen
+            applyBars()
+        })
+        AlertDialog.Builder(this)
+            .setItems(items.map { it.label }.toTypedArray()) { _, i -> items[i].run() }
+            .show()
+    }
+
+    // ---------- abas ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun tabName(t: Tab): String =
+        t.title.ifEmpty { hostOf(t.web.url ?: t.pending).ifEmpty { "Nova aba" } }
+
+    /** Cria a aba (sem carregar nada). [from] é a aba de onde ela veio: ao fechar, volta para ela. */
+    private fun addTab(from: Tab?): Tab {
+        val t = Tab(WebView(this))
+        t.opener = from
+        setupTab(t)
+        t.web.visibility = View.GONE
+        holder.addView(
+            t.web,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        AlertDialog.Builder(this).setItems(items) { _, i ->
-            when (i) {
-                0 -> if (web.canGoBack()) web.goBack()
-                1 -> if (web.canGoForward()) web.goForward()
-                2 -> web.reload()
-                3 -> pickTv()
-                4 -> startActivity(Intent(this, RemoteActivity::class.java))
-                5 -> settingsDialog()
-                6 -> showLog()
-                7 -> {
-                    fullscreen = !fullscreen
-                    top.visibility = if (fullscreen) View.GONE else View.VISIBLE
-                    status.visibility = if (fullscreen) View.GONE else View.VISIBLE
-                }
+        t.chip = makeChip(t)
+        tabStrip.addView(t.chip)
+        tabs.add(t)
+        renderTabs()
+        return t
+    }
+
+    /** Abre uma aba. [show] = true vai para ela; false deixa em segundo plano. */
+    private fun openTab(url: String?, show: Boolean, from: Tab? = null): Tab? {
+        if (tabs.size >= maxTabs) { say("Limite de $maxTabs abas: feche alguma."); return null }
+        val t = addTab(from)
+        if (show) select(tabs.indexOf(t))
+        if (url != null) t.web.loadUrl(url)
+        return t
+    }
+
+    private fun newTab() { openTab(homeUrl(), true, null) }
+
+    private fun select(i: Int) {
+        if (i !in tabs.indices) return
+        curIdx = i
+        tabs.forEachIndexed { k, t -> t.web.visibility = if (k == i) View.VISIBLE else View.GONE }
+        val t = tabs[i]
+        val p = t.pending
+        if (p != null) {
+            t.pending = null
+            t.web.loadUrl(p)
+        }
+        bar.setText(p ?: t.web.url ?: "") // trocar de aba é ação sua: o endereço mostrado acompanha
+        refreshSend()
+        renderTabs()
+        updateStar()
+        tabScroll.post { tabScroll.smoothScrollTo(t.chip.left, 0) }
+    }
+
+    private fun closeTab(t: Tab) {
+        val i = tabs.indexOf(t)
+        if (i < 0) return
+        if (tabs.size == 1) { // a última aba não fecha: volta para a página inicial
+            t.web.loadUrl(homeUrl())
+            say("Esta é a única aba: voltei para a página inicial.")
+            return
+        }
+        tabStrip.removeView(t.chip)
+        holder.removeView(t.web)
+        t.web.stopLoading()
+        t.web.destroy()
+        tabs.removeAt(i)
+        tabs.forEach { if (it.opener === t) it.opener = null }
+        if (i < curIdx) {
+            curIdx--
+        } else if (i == curIdx) {
+            val back = t.opener?.let { tabs.indexOf(it) } ?: -1
+            curIdx = (if (back >= 0) back else i - 1).coerceIn(0, tabs.size - 1)
+        }
+        select(curIdx)
+    }
+
+    private fun makeChip(t: Tab): LinearLayout {
+        val title = TextView(this).apply {
+            textSize = 12f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            maxWidth = dp(120)
+            setPadding(dp(10), dp(8), dp(4), dp(8))
+            setOnClickListener { select(tabs.indexOf(t)) }
+        }
+        val x = TextView(this).apply {
+            text = "×"
+            textSize = 16f
+            setPadding(dp(8), dp(4), dp(10), dp(4))
+            setOnClickListener { closeTab(t) }
+        }
+        t.chipTitle = title
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(title)
+            addView(x)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(4) }
+        }
+    }
+
+    private fun renderTabs() {
+        tabs.forEachIndexed { i, t ->
+            val active = i == curIdx
+            t.chip.setBackgroundColor(if (active) 0xFFCFE0FF.toInt() else 0xFFEAEAEA.toInt())
+            t.chipTitle.text = tabName(t)
+            t.chipTitle.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
+    private fun showTabs() {
+        val names = tabs.mapIndexed { i, t -> (if (i == curIdx) "● " else "") + tabName(t) }
+        AlertDialog.Builder(this)
+            .setTitle("Abas (${tabs.size})")
+            .setItems(names.toTypedArray()) { _, i -> select(i) }
+            .setNeutralButton("Nova aba") { _, _ -> newTab() }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    /** Botão simples da barra (+ e ☆). */
+    private fun barButton(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 18f
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(6), dp(12), dp(6))
+        setOnClickListener { onClick() }
+    }
+
+    // ---------- favoritos ----------
+    private fun loadFavs() {
+        favs.clear()
+        try {
+            val a = JSONArray(prefs.getString("favs", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                favs.add(Fav(o.getString("n"), o.getString("u")))
             }
-        }.show()
+        } catch (e: Exception) { }
+    }
+
+    private fun saveFavs() {
+        val a = JSONArray()
+        favs.forEach { a.put(JSONObject().put("n", it.name).put("u", it.url)) }
+        prefs.edit().putString("favs", a.toString()).apply()
+    }
+
+    private fun sameUrl(a: String?, b: String?) =
+        a != null && b != null && a.trimEnd('/') == b.trimEnd('/')
+
+    private fun favOf(u: String?): Fav? = favs.firstOrNull { sameUrl(it.url, u) }
+
+    private fun updateStar() {
+        starBtn.text = if (favOf(web.url) != null) "★" else "☆"
+    }
+
+    private fun renderFavs() {
+        favStrip.removeAllViews()
+        if (favs.isEmpty()) {
+            favStrip.addView(TextView(this).apply {
+                text = "Sem favoritos: toque em ☆ para salvar o site"
+                textSize = 12f
+            })
+        }
+        for (f in favs) {
+            favStrip.addView(TextView(this).apply {
+                text = f.name
+                textSize = 12f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(120)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setBackgroundColor(0xFFEAEAEA.toInt())
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(4) }
+                setOnClickListener { go(f.url) }          // toque: abre direto
+                setOnLongClickListener { manageFav(f); true } // segurar: abrir em nova aba, renomear, remover
+            })
+        }
+        updateStar()
+    }
+
+    /** ☆: salva a página aberta; ★ (já salva): abre as opções dela. */
+    private fun toggleFav() {
+        val u = web.url
+        if (u == null || !u.startsWith("http")) { say("Abra um site antes de salvar nos favoritos."); return }
+        val old = favOf(u)
+        if (old != null) { manageFav(old); return }
+        askName("Salvar nos favoritos", tabName(cur).take(30)) { name ->
+            favs.add(Fav(name.ifEmpty { hostOf(u) }, u))
+            saveFavs()
+            renderFavs()
+            say("Favorito salvo: ${favs.last().name}")
+        }
+    }
+
+    private fun manageFav(f: Fav) {
+        val items = ArrayList<Item>()
+        items.add(Item("Abrir") { go(f.url) })
+        items.add(Item("Abrir em nova aba") { openTab(f.url, true, cur) })
+        items.add(Item("Renomear") {
+            askName("Renomear favorito", f.name) { name ->
+                if (name.isNotEmpty()) { f.name = name; saveFavs(); renderFavs() }
+            }
+        })
+        items.add(Item("Remover dos favoritos") {
+            favs.remove(f)
+            saveFavs()
+            renderFavs()
+            say("Favorito removido: ${f.name}")
+        })
+        AlertDialog.Builder(this)
+            .setTitle(f.name)
+            .setItems(items.map { it.label }.toTypedArray()) { _, i -> items[i].run() }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun showFavs() {
+        if (favs.isEmpty()) { say("Sem favoritos ainda. Abra um site e use ☆ ou ☰ > Salvar."); return }
+        AlertDialog.Builder(this)
+            .setTitle("Favoritos")
+            .setItems(favs.map { it.name }.toTypedArray()) { _, i -> go(favs[i].url) }
+            .setNeutralButton("Salvar esta página") { _, _ -> toggleFav() }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    private fun askName(title: String, initial: String, onOk: (String) -> Unit) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), 0) }
+        val et = EditText(this).apply { setText(initial); setSingleLine(); selectAll() }
+        box.addView(et)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(box)
+            .setPositiveButton("Salvar") { _, _ -> onOk(et.text.toString().trim()) }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun label(m: Media): String {
