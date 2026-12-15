@@ -1,6 +1,10 @@
 name: Compilar APK
+# App de ESPELHAMENTO (pasta raiz). Não roda quando só a pasta "buscador" muda.
 on:
   push:
+    paths-ignore:
+      - 'buscador/**'
+      - '.github/workflows/build-buscador.yml'
   workflow_dispatch:
 jobs:
   apk:
@@ -14,8 +18,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: 8.5
+      - name: Usar a chave fixa de assinatura (assim cada versão instala por cima da anterior)
+        run: |
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+      - name: Numero da versao = numero da execucao
+        run: sed -i "s/versionCode = [0-9]*/versionCode = ${{ github.run_number }}/" app/build.gradle.kts
       - run: gradle assembleDebug --no-daemon
+      - name: Nomear o APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk castleve-espelhamento.apk
       - uses: actions/upload-artifact@v4
         with:
           name: castleve-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: castleve-espelhamento.apk
