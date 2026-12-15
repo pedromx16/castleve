@@ -32,12 +32,13 @@ class RelayService : Service() {
     companion object {
         const val PORT = 8766
 
-        fun start(ctx: Context, tv: Tv, url: String, kind: String, referer: String?, cookie: String?, ua: String?, mime: String = "", ext: String = "mp4") {
+        fun start(ctx: Context, tv: Tv, url: String, kind: String, referer: String?, cookie: String?, ua: String?, mime: String = "", ext: String = "mp4", origin: String? = null) {
             val i = Intent(ctx, RelayService::class.java)
                 .putExtra("tv", tv.toJson())
                 .putExtra("url", url)
                 .putExtra("kind", kind)
                 .putExtra("ref", referer ?: "")
+                .putExtra("origin", origin ?: "")
                 .putExtra("cookie", cookie ?: "")
                 .putExtra("ua", ua ?: "")
                 .putExtra("mime", mime)
@@ -49,6 +50,8 @@ class RelayService : Service() {
     @Volatile private var running = false
     @Volatile private var everConnected = false
     @Volatile private var finished = false
+    /** Número do último pedaço HLS entregue: uma conexão nova continua dali, não do começo. */
+    @Volatile private var hlsLast = -1L
     @Volatile private var lastNote = ""
 
     private fun note(m: String) {
@@ -82,7 +85,12 @@ class RelayService : Service() {
         mime = intent.getStringExtra("mime") ?: ""
         ext = intent.getStringExtra("ext")?.takeIf { it.isNotEmpty() } ?: "mp4"
         val h = LinkedHashMap<String, String>()
-        intent.getStringExtra("ref")?.takeIf { it.isNotEmpty() }?.let { h["Referer"] = it }
+        val refer = intent.getStringExtra("ref")?.takeIf { it.isNotEmpty() }
+        refer?.let { h["Referer"] = it }
+        // Origin: o que o navegador mandou; se não houver, o endereço do site do Referer (os CDNs costumam conferir).
+        (intent.getStringExtra("origin")?.takeIf { it.isNotEmpty() }
+            ?: refer?.let { r -> try { java.net.URL(r).let { u -> "${u.protocol}://${u.authority}" } } catch (e: Exception) { null } })
+            ?.let { h["Origin"] = it }
         intent.getStringExtra("cookie")?.takeIf { it.isNotEmpty() }?.let { h["Cookie"] = it }
         h["User-Agent"] = intent.getStringExtra("ua")?.takeIf { it.isNotEmpty() }
             ?: "Mozilla/5.0 (Linux; Android 11) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
@@ -209,6 +217,17 @@ class RelayService : Service() {
             val head = first.startsWith("HEAD")
             Bus.log("TV pediu: ${first.take(60)}  Range=${range ?: "-"}")
             val o = c.getOutputStream()
+            // Só GET/HEAD são pedidos de vídeo. Qualquer outra coisa (ex.: "AUTH", sondagem de rede) é recusada
+            // SEM mexer no vídeo que já está tocando: antes, um pedido assim derrubava a transmissão.
+            val method = first.substringBefore(' ').uppercase()
+            if (method != "GET" && method != "HEAD") {
+                Bus.log("Ignorei um pedido que não é de vídeo: ${first.take(40)}")
+                try {
+                    o.write("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    o.flush()
+                } catch (e: Exception) { }
+                return
+            }
             if (kind == "proxy") {
                 everConnected = true
                 try {
@@ -226,13 +245,18 @@ class RelayService : Service() {
             )
             o.flush()
             if (head) return
+            if (kind == "hls" && finished) return // já mandei o vídeo inteiro: nada mais a enviar
 
             val my = gen.incrementAndGet() // uma nova conexão da TV substitui a anterior
             everConnected = true
             val alive = { running && gen.get() == my }
             val say = { m: String -> if (alive()) Bus.say(m) }
             try {
-                if (kind == "hls") HlsRelay(url, headers, o, alive, say).run()
+                if (kind == "hls") {
+                    // Se a TV reconectou no meio do vídeo, volta 1 pedaço (sobreposição pequena) e segue dali.
+                    val from = if (hlsLast >= 0) hlsLast - 2 else -1L
+                    HlsRelay(url, headers, o, alive, say, startAfter = from, onSeq = { hlsLast = it }).run()
+                }
                 else Transcoder(url, headers, o, alive, say).run()
                 if (alive()) {
                     finished = true

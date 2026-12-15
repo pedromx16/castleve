@@ -8,6 +8,13 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.view.Menu
+import android.view.MenuItem
+import android.widget.ProgressBar
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Message
@@ -58,6 +65,9 @@ import kotlin.concurrent.thread
  */
 class BrowserActivity : Activity() {
     private class Media(val url: String, val kind: String, val id: String? = null) {
+        /** Cabeçalhos que o navegador mandou ao pedir este vídeo (o do site do player, não o da aba). */
+        var ref: String? = null
+        var origin: String? = null
         /** Quanto menor, mais provável de tocar numa TV DLNA comum. */
         val rank: Int
             get() = when (kind) {
@@ -175,7 +185,6 @@ class BrowserActivity : Activity() {
         addr.addView(barButton("⌂") { showHomePage() })
         addr.addView(omni, LinearLayout.LayoutParams(0, WC, 1f).apply { setMargins(dp(2), 0, dp(6), 0) })
         addr.addView(tabCountBtn, LinearLayout.LayoutParams(dp(30), dp(30)).apply { setMargins(dp(2), 0, dp(2), 0) })
-        addr.addView(barButton("⋮") { showMenu() })
 
         top = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         top.addView(addr)
@@ -207,6 +216,7 @@ class BrowserActivity : Activity() {
         frame.addView(root, FrameLayout.LayoutParams(MP, MP))
         frame.addView(switcher, FrameLayout.LayoutParams(MP, MP))
         setContentView(frame)
+        styleActionBar()
 
         // Abas: se o Android matou o app e está restaurando, volta com as mesmas abas.
         val saved = savedInstanceState?.getStringArrayList("tabs")
@@ -262,10 +272,11 @@ class BrowserActivity : Activity() {
         super.onResume()
         resumed = true
         tabs.forEach { it.web.onResume() }
-        Bus.onSay = { say(it) }
+        Bus.onSay = { step(it) }
         tv = Tv.fromJson(prefs.getString("tv", null))
         say(tvText())
         loadSink()
+        quietCheck()
         ui.postDelayed(poll, 2500)
     }
 
@@ -514,7 +525,14 @@ class BrowserActivity : Activity() {
                 if (adblock && isAd(u)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
-                kindOf(u)?.let { addMedia(t, Media(u, it)) }
+                kindOf(u)?.let { k ->
+                    val m = Media(u, k)
+                    for ((hk, hv) in r.requestHeaders) {
+                        if (hk.equals("Referer", true)) m.ref = hv
+                        if (hk.equals("Origin", true)) m.origin = hv
+                    }
+                    addMedia(t, m)
+                }
                 return null
             }
 
@@ -645,9 +663,24 @@ class BrowserActivity : Activity() {
 
     private fun isAd(u: String): Boolean = AdBlock.isAd(u)
 
+    private fun mediaKey(u: String): String = try { URL(u).let { it.host + it.path } } catch (e: Exception) { u }
+
     private fun addMedia(t: Tab, m: Media) {
         val added = synchronized(t.media) {
-            if (t.media.containsKey(m.url) || t.media.size >= 30) false else { t.media[m.url] = m; true }
+            val k = mediaKey(m.url)
+            val old = t.media.keys.firstOrNull { mediaKey(it) == k }
+            when {
+                old == m.url -> false
+                old != null -> { // mesmo vídeo com token novo: fica o mais recente e herda os cabeçalhos
+                    val prev = t.media.remove(old)
+                    if (m.ref == null) m.ref = prev?.ref
+                    if (m.origin == null) m.origin = prev?.origin
+                    t.media[m.url] = m
+                    true
+                }
+                t.media.size >= 30 -> false
+                else -> { t.media[m.url] = m; true }
+            }
         }
         // Só atualiza o botão se for a aba que está na tela (roda na tela principal, onde "cur" é seguro).
         if (added) ui.post { if (t === tabs.getOrNull(curIdx)) refreshSend() }
@@ -1376,19 +1409,21 @@ class BrowserActivity : Activity() {
 
     private fun send(m: Media) {
         val t = tv
-        if (t == null) { say("Escolha a TV primeiro (botão TV)."); return }
+        if (t == null) { pickTv { send(m) }; return } // escolhe a TV, conecta e envia em seguida
+        procStart("Enviando para a TV")
+        step("Vídeo: ${m.kind.uppercase()} • ${hostOf(m.url)}")
         // O que o site pediu (a TV não manda isso; quem converte manda no lugar dela).
         val job = Job(
             t, m, (prefs.getString("pcAddr", "") ?: "").trim(),
-            web.url, CookieManager.getInstance().getCookie(m.url), web.settings.userAgentString
+            m.ref ?: web.url, CookieManager.getInstance().getCookie(m.url), web.settings.userAgentString
         )
         val mode = convMode()
         // Para o vídeo no celular, para não tocar nos dois lugares.
         web.evaluateJavascript("document.querySelectorAll('video,audio').forEach(function(v){v.pause()})", null)
         if (m.kind == "youtube") {
             bg {
-                say("Abrindo o YouTube na TV...")
-                say(YouTubeDial.launch(t, m.id!!) + " Pode fechar o app.")
+                step("Abrindo o YouTube na TV...")
+                step(YouTubeDial.launch(t, m.id!!) + " Pode fechar o app.")
             }
             return
         }
@@ -1401,9 +1436,10 @@ class BrowserActivity : Activity() {
             accepts == false -> notSupported(job, mode, "A sua TV (${t.name}) não informa suporte ao formato $fmt.")
             m.kind in setOf("mp4", "mov", "mkv", "video") && mode != 0 -> bg {
                 // O tipo (mp4/mkv) passa na lista da TV, mas o que está dentro pode não passar.
-                say("Verificando o que há dentro do vídeo...")
+                step("Verificando o que há dentro do vídeo...")
                 val hd = HashMap<String, String>()
                 job.ref?.let { hd["Referer"] = it }
+                m.origin?.let { hd["Origin"] = it }
                 job.cookie?.let { hd["Cookie"] = it }
                 job.ua?.let { hd["User-Agent"] = it }
                 val why = MediaProbe.problem(m.url, hd)
@@ -1417,7 +1453,7 @@ class BrowserActivity : Activity() {
     private fun notSupported(job: Job, mode: Int, reason: String) {
         when (mode) {
             3 -> bg {
-                say("$reason Convertendo...")
+                step("$reason Convertendo...")
                 convert(job)
             }
             1 -> askConvert(job, reason, true)
@@ -1445,33 +1481,33 @@ class BrowserActivity : Activity() {
 
     /** Envia o link como está e confere se a TV tocou; se ela recusar, oferece converter conforme o modo. */
     private fun direct(job: Job, mode: Int) {
-        say("Enviando para ${job.t.name}...")
+        step("Enviando para ${job.t.name}...")
         try {
             Dlna.play(job.t, job.m.url)
         } catch (e: Exception) {
             if (e.message?.contains("não respondeu") == true) {
-                say(e.message ?: "A TV não respondeu.")
+                step(e.message ?: "A TV não respondeu.")
                 return
             }
             // Ex.: erro 716 da Samsung antiga: não alcança o link (https, link longo, site que exige cabeçalhos).
             // O celular busca o arquivo e entrega à TV em http simples.
-            say("${e.message}. Repassando em http pelo celular...")
+            step("${e.message}. Repassando em http pelo celular...")
             passthrough(job, mode)
             return
         }
         val s = watch(job.t, 5)
         val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
         when {
-            s == "PLAYING" -> { say("A TV está tocando. Pode fechar o app."); openRemote() }
+            s == "PLAYING" -> { step("A TV está tocando. Pode fechar o app."); openRemote() }
             refused && mode == 3 -> {
-                say("A TV não aceitou este vídeo. Convertendo...")
+                step("A TV não aceitou este vídeo. Convertendo...")
                 convert(job)
             }
             refused && mode == 1 -> ui.post {
                 askConvert(job, "A TV recebeu o vídeo, mas não conseguiu tocar (formato não aceito, ou o site exige cookie/Referer).", false)
             }
-            refused -> say("A TV não tocou: formato não aceito, ou o site exige cookie/Referer. Ative a conversão nos Ajustes.")
-            else -> say("Enviado (estado da TV: $s). Pode fechar o app.")
+            refused -> step("A TV não tocou: formato não aceito, ou o site exige cookie/Referer. Ative a conversão nos Ajustes.")
+            else -> step("Enviado (estado da TV: $s). Pode fechar o app.")
         }
     }
 
@@ -1481,19 +1517,19 @@ class BrowserActivity : Activity() {
         val ext = if (m.kind in setOf("mp4", "mov", "mkv", "webm", "mp3", "m4a", "aac", "ogg", "flac", "wav")) m.kind else "mp4"
         val mime = mimeGuess(m) ?: Dlna.mimeOf(m.url)
         try {
-            RelayService.start(this, job.t, m.url, "proxy", job.ref, job.cookie, job.ua, mime, ext)
+            RelayService.start(this, job.t, m.url, "proxy", job.ref, job.cookie, job.ua, mime, ext, m.origin)
         } catch (e: Exception) {
             throw Exception("O Android não deixou iniciar o serviço (deixe o app aberto até a TV tocar): ${e.message}")
         }
         val s = watch(job.t, 10)
         val refused = s == "STOPPED" || s == "NO_MEDIA_PRESENT"
         when {
-            s == "PLAYING" -> { say("A TV está tocando (repassado pelo celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
-            refused && mode == 3 -> { say("A TV não tocou. Convertendo..."); convert(job) }
+            s == "PLAYING" -> { step("A TV está tocando (repassado pelo celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
+            refused && mode == 3 -> { step("A TV não tocou. Convertendo..."); convert(job) }
             refused && mode == 1 -> ui.post {
                 askConvert(job, "A TV recebeu o vídeo em http, mas não conseguiu tocar.", false)
             }
-            refused -> say("A TV não tocou mesmo em http: o formato deve ser o problema. Ative a conversão nos Ajustes.")
+            refused -> step("A TV não tocou mesmo em http: o formato deve ser o problema. Ative a conversão nos Ajustes.")
         }
     }
 
@@ -1504,24 +1540,25 @@ class BrowserActivity : Activity() {
 
     private fun viaPhone(t: Tv, m: Media, ref: String?, cookie: String?, ua: String?) {
         if (m.kind == "mpd") throw Exception("DASH (.mpd) só dá para converter no PC. Configure o PC nos Ajustes.")
-        say("Convertendo no celular...")
+        step("Convertendo no celular...")
         val kind = if (m.kind == "m3u8") "hls" else "transcode"
         try {
-            RelayService.start(this, t, m.url, kind, ref, cookie, ua)
+            RelayService.start(this, t, m.url, kind, ref, cookie, ua, origin = m.origin)
         } catch (e: Exception) {
             throw Exception("O Android não deixou iniciar o serviço (deixe o app aberto até a TV tocar): ${e.message}")
         }
         val s = watch(t, 12)
-        if (s == "PLAYING") { say("A TV está tocando (convertido no celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
+        if (s == "PLAYING") { step("A TV está tocando (convertido no celular). Pode fechar o app; fica uma notificação com 'Parar'."); openRemote() }
+        else step("Enviado (estado da TV: $s). Se não tocar, veja o Log nos menus.")
     }
 
     /** O PC baixa, converte para H.264+AAC em MPEG-TS e serve; a TV toca esse endereço. */
     private fun viaPc(t: Tv, m: Media, pc: String, ref: String?, cookie: String?, ua: String?) {
-        say("Pedindo ao PC para converter...")
+        step("Pedindo ao PC para converter...")
         val stream = Converter.prepare(pc, m.url, ref, cookie, ua)
         Dlna.play(t, stream, "video/mp2t", "00")
         val s = watch(t, 8)
-        say(
+        step(
             if (s == "PLAYING") "A TV está tocando (convertido no PC). Pode fechar o app, mas deixe o PC ligado com o conversor aberto."
             else "Enviado pelo PC (estado da TV: $s). Se não tocar, veja a janela do conversor no PC."
         )
@@ -1531,7 +1568,8 @@ class BrowserActivity : Activity() {
     /** Confere por alguns segundos se a TV realmente começou. Devolve o último estado (ou PLAYING). */
     private fun watch(t: Tv, tries: Int): String {
         var s = "?"
-        repeat(tries) {
+        repeat(tries) { n ->
+            step("Esperando a TV começar a tocar... (${n + 1}/$tries)")
             Thread.sleep(2000)
             s = try { Dlna.state(t) } catch (e: Exception) { "?" }
             if (s == "PLAYING") return s
@@ -1539,30 +1577,261 @@ class BrowserActivity : Activity() {
         return s
     }
 
-    // ---------- TV ----------
-    private fun pickTv() = bg {
-        say("Procurando TVs...")
-        val list = Dlna.discover(this)
-        if (list.isEmpty()) {
-            say("Nenhuma TV achada. Na tela inicial dá para digitar o IP.")
-            return@bg
-        }
-        if (list.size == 1) { choose(list[0]); return@bg }
+    // ---------- TV: escolher, conectar, mostrar o andamento ----------
+    private var connState = 0 // 0 sem TV, 1 conectando, 2 conectada, 3 sem resposta
+
+    /** Barra de título: nome do app + "● Conectada: TV (IP)" colorido. */
+    private fun setConn(state: Int, t: Tv?) {
+        connState = state
         ui.post {
-            AlertDialog.Builder(this)
-                .setTitle("Escolha a TV")
-                .setItems(list.map { "${it.name} (${it.ip})" }.toTypedArray()) { _, i -> choose(list[i]) }
-                .show()
+            val ab = actionBar ?: return@post
+            val (color, text) = when {
+                t == null || state == 0 -> Pair(cSub, "Nenhuma TV — toque em 📺")
+                state == 1 -> Pair(0xFFF9A825.toInt(), "Conectando a ${t.name}...")
+                state == 2 -> Pair(0xFF2E9E4F.toInt(), "Conectada: ${t.name} (${t.ip})")
+                else -> Pair(0xFFD93025.toInt(), "Sem resposta: ${t.name} (${t.ip})")
+            }
+            val sp = SpannableString("● $text")
+            sp.setSpan(ForegroundColorSpan(color), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sp.setSpan(ForegroundColorSpan(cSub), 1, sp.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            ab.subtitle = sp
         }
     }
 
-    private fun choose(t: Tv) {
+    /** Confere em silêncio (sem janela) se a TV salva está respondendo. */
+    private fun quietCheck() {
+        val t = tv
+        if (t == null) { setConn(0, null); return }
+        setConn(1, t)
+        thread {
+            val ok = try { Dlna.state(t); true } catch (e: Exception) { false }
+            setConn(if (ok) 2 else 3, t)
+        }
+    }
+
+    private fun styleActionBar() {
+        val ab = actionBar ?: return
+        ab.setBackgroundDrawable(ColorDrawable(cSurface))
+        val title = SpannableString("Cast Leve - Navegador")
+        title.setSpan(ForegroundColorSpan(cText), 0, title.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        ab.title = title
+    }
+
+    private fun actionBtn(label: String, onClick: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 22f
+        gravity = Gravity.CENTER
+        setTextColor(cText)
+        setPadding(dp(12), 0, dp(12), 0)
+        setOnClickListener { onClick() }
+    }
+
+    // Os botões 📺 (TV) e ⋮ (menu) ficam na faixa do título, sempre à vista.
+    override fun onCreateOptionsMenu(menu: Menu): Boolean {
+        menu.add(0, 1, 0, "TV").apply {
+            actionView = actionBtn("📺") { tvPanel() }
+            setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        }
+        menu.add(0, 2, 1, "Menu").apply {
+            actionView = actionBtn("⋮") { showMenu() }
+            setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+        }
+        return true
+    }
+
+    private fun tvPanel() {
+        val t = tv
+        if (t == null) { pickTv(null); return }
+        val items = listOf(
+            Item("Testar a conexão") { connect(t, null) },
+            Item("Escolher outra TV") { pickTv(null) },
+            Item("Controle remoto da TV") { startActivity(Intent(this, RemoteActivity::class.java)) }
+        )
+        AlertDialog.Builder(this)
+            .setTitle("📺 ${t.name} — ${t.ip}")
+            .setItems(items.map { it.label }.toTypedArray()) { _, i -> items[i].run() }
+            .setNegativeButton("Fechar", null)
+            .show()
+    }
+
+    /** Procura as TVs, mostra a lista (nome + IP), conecta na escolhida e, se [after] existir, continua (ex.: envia o vídeo). */
+    private fun pickTv(after: (() -> Unit)? = null) {
+        var cancelled = false
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(16), dp(20), dp(8)) }
+        box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true })
+        box.addView(TextView(this).apply {
+            text = "Procurando TVs no Wi-Fi...\nLeva uns 4 segundos."
+            textSize = 13f
+            setPadding(0, dp(10), 0, 0)
+        })
+        val d = AlertDialog.Builder(this)
+            .setTitle("Procurar TV")
+            .setView(box)
+            .setNegativeButton("Cancelar") { _, _ -> cancelled = true }
+            .setOnCancelListener { cancelled = true }
+            .show()
+        bg {
+            val list = Dlna.discover(this)
+            ui.post {
+                d.dismiss()
+                if (!cancelled) showTvList(list, after)
+            }
+        }
+    }
+
+    private fun showTvList(list: List<Tv>, after: (() -> Unit)?) {
+        val b = AlertDialog.Builder(this)
+        if (list.isEmpty()) {
+            b.setTitle("Nenhuma TV encontrada")
+            b.setMessage("Confira se a TV está ligada e se o celular está no mesmo Wi-Fi dela. Se souber o IP da TV, use \"Digitar IP\".")
+        } else {
+            b.setTitle("Escolha a TV")
+            b.setItems(list.map { "📺 ${it.name}\n${it.ip}" + if (it.ip == tv?.ip) "  •  atual" else "" }.toTypedArray()) { _, i ->
+                choose(list[i], after)
+            }
+        }
+        b.setNeutralButton("Procurar de novo") { _, _ -> pickTv(after) }
+        b.setNegativeButton("Digitar IP") { _, _ -> askIp(after) }
+        b.show()
+    }
+
+    private fun askIp(after: (() -> Unit)?) {
+        val e = EditText(this).apply {
+            hint = "Ex.: 192.168.0.25"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setText(tv?.ip ?: "")
+        }
+        val box = LinearLayout(this).apply { setPadding(dp(20), dp(8), dp(20), 0); addView(e, LinearLayout.LayoutParams(MP, WC)) }
+        AlertDialog.Builder(this)
+            .setTitle("IP da TV")
+            .setView(box)
+            .setPositiveButton("Conectar") { _, _ ->
+                val ip = e.text.toString().trim()
+                if (ip.isNotEmpty()) {
+                    procStart("Procurando a TV")
+                    step("Perguntando para $ip...")
+                    bg {
+                        val l = Dlna.discover(this, ip)
+                        if (l.isEmpty()) {
+                            step("Erro: nenhuma TV respondeu em $ip. Confira o IP e se a TV está ligada.")
+                            return@bg
+                        }
+                        ui.post { choose(l[0], after) }
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun choose(t: Tv, after: (() -> Unit)? = null) {
         tv = t
         prefs.edit().putString("tv", t.toJson()).apply()
-        say(tvText())
         sink = emptySet()
         ui.post { refreshSend() }
-        bg { fetchSink(t) }
+        connect(t, after)
+    }
+
+    /** Conecta: confere que a TV responde, lê o que ela toca e mostra "Conectada". Depois, continua com [after]. */
+    private fun connect(t: Tv, after: (() -> Unit)?) {
+        setConn(1, t)
+        procStart(if (after != null) "Enviando para a TV" else "Conectando à TV")
+        step("Conectando à ${t.name} (${t.ip})...")
+        bg {
+            val st = try { Dlna.state(t) } catch (e: Exception) { null }
+            if (st == null) {
+                setConn(3, t)
+                step("Erro: a TV não respondeu em ${t.ip}. Confira se ela está ligada e no mesmo Wi-Fi.")
+                return@bg
+            }
+            step("A TV respondeu ✓ (estado: $st).")
+            step("Lendo os formatos que a TV toca...")
+            fetchSink(t)
+            setConn(2, t)
+            if (after != null) {
+                step("Conectada ✓ — enviando o vídeo...")
+                ui.post { after() }
+            } else {
+                step("TV conectada: ${t.name} (${t.ip}).")
+            }
+        }
+    }
+
+    // ---------- janela do andamento (o que está acontecendo, passo a passo) ----------
+    private val procLines = ArrayList<String>()
+    private var procDialog: AlertDialog? = null
+    private var procText: TextView? = null
+    private var procSpin: ProgressBar? = null
+    private var procTitle = ""
+    private var procResult = 0 // 0 em andamento, 1 deu certo, 2 falhou
+    private var procActive = false
+
+    private fun finalKind(m: String): Int = when {
+        m.startsWith("A TV está tocando") || m.startsWith("Enviado") || m.startsWith("TV conectada") ||
+            m.startsWith("O vídeo foi todo enviado") || m.contains("Pode fechar o app") -> 1
+        m.startsWith("Erro") || m.startsWith("A TV não respondeu") || m.startsWith("O Android não deixou") ||
+            m.startsWith("Parou") || m.startsWith("Repasse parou") ||
+            (m.startsWith("A TV não tocou") && !m.contains("Convertendo")) -> 2
+        else -> 0
+    }
+
+    /** Abre a janela (ou continua a que já está aberta, mantendo o histórico dela). */
+    private fun procStart(title: String) {
+        procTitle = title
+        if (procActive && procDialog?.isShowing == true) { procResult = 0; procRender(); return }
+        procLines.clear()
+        procResult = 0
+        procActive = true
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(4)) }
+        val spin = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true }
+        val txt = TextView(this).apply { textSize = 13f; setTextIsSelectable(true); setPadding(0, dp(10), 0, dp(6)) }
+        box.addView(spin, LinearLayout.LayoutParams(MP, WC))
+        box.addView(txt)
+        procSpin = spin
+        procText = txt
+        procDialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Fechar", null)
+            .setNeutralButton("Controle remoto") { _, _ -> startActivity(Intent(this, RemoteActivity::class.java)) }
+            .setOnDismissListener { procActive = false }
+            .show()
+        procRender()
+    }
+
+    private fun procAppend(msg: String) {
+        val waiting = msg.startsWith("Esperando a TV")
+        if (waiting && procLines.lastOrNull()?.startsWith("Esperando a TV") == true) procLines[procLines.size - 1] = msg
+        else procLines.add(msg)
+        procResult = finalKind(msg)
+        procRender()
+    }
+
+    private fun procRender() {
+        val sb = StringBuilder()
+        procLines.forEachIndexed { i, l ->
+            val mark = when {
+                i < procLines.lastIndex -> "✓"
+                procResult == 1 -> "✅"
+                procResult == 2 -> "⚠️"
+                else -> "⏳"
+            }
+            sb.append(mark).append(' ').append(l).append('\n')
+        }
+        procText?.text = sb.toString().trimEnd()
+        procSpin?.visibility = if (procResult == 0) View.VISIBLE else View.GONE
+        procDialog?.setTitle(when (procResult) { 1 -> "Pronto"; 2 -> "Não deu certo"; else -> procTitle })
+        procDialog?.getButton(AlertDialog.BUTTON_NEUTRAL)?.visibility =
+            if (procResult == 1 && tv != null) View.VISIBLE else View.GONE
+    }
+
+    /** Mensagem na barra de status E na janela do andamento (quando ela está aberta). */
+    private fun step(msg: String) {
+        ui.post {
+            status.text = msg
+            if (procActive) procAppend(msg)
+        }
     }
 
     /** Lê os formatos que a TV declara (guardados por TV, para não perguntar toda vez). */
@@ -1581,7 +1850,7 @@ class BrowserActivity : Activity() {
         prefs.edit().putString("sinkTv", t.ip).putString("sink", s.joinToString("|")).apply()
         sink = s
         ui.post { refreshSend() }
-        say(tvText() + if (s.isEmpty()) " — não consegui ler os formatos dela." else " — aceita ${s.size} formatos.")
+        step(tvText() + if (s.isEmpty()) " — não consegui ler os formatos dela." else " — aceita ${s.size} formatos.")
     }
 
     private fun tvText() = tv?.let { "TV: ${it.name} (${it.ip})" } ?: "Nenhuma TV escolhida."
@@ -1610,7 +1879,7 @@ class BrowserActivity : Activity() {
 
     private fun bg(block: () -> Unit) {
         thread {
-            try { block() } catch (e: Exception) { say("Erro: ${e.message}") }
+            try { block() } catch (e: Exception) { step("Erro: ${e.message}") }
         }
     }
 

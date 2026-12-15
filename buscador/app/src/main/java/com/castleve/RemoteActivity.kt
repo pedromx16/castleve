@@ -150,8 +150,10 @@ class RemoteActivity : Activity() {
     private fun explain(): String {
         val t = tv
         val lines = Bus.dump().lines()
-        val relay = lines.lastOrNull {
-            it.contains("cortou") || it.contains("Repasse parou") || it.contains("Erro") ||
+        // Só os últimos eventos: um erro do começo da sessão (ex.: "701" ao iniciar) não explica uma parada tardia.
+        val recent = lines.takeLast(14)
+        val relay = recent.lastOrNull {
+            it.contains("cortou") || it.contains("Repasse parou") || it.contains("Parou:") || it.contains("Erro") ||
                 it.contains("recusou") || it.contains("HTTP 4") || it.contains("HTTP 5")
         }
         return when {
@@ -161,6 +163,8 @@ class RemoteActivity : Activity() {
                 "Perda de conexão com a TV (${t?.ip}): não respondeu ${fails} vezes seguidas. Erro: $lastErr. " +
                     "A TV pode ter sido desligada, entrado em espera ou saído do Wi-Fi."
             dur > 0 && maxRel >= dur - 5 -> "O vídeo terminou (chegou a ${clock(maxRel)} de ${clock(dur)})."
+            recent.any { it.contains("O vídeo foi todo enviado") } ->
+                "O vídeo terminou: o celular enviou tudo e a TV tocou até o fim (${clock(maxRel)})."
             tstatus.equals("ERROR_OCCURRED", true) ->
                 "A TV informou um erro de reprodução (formato não suportado, arquivo ilegível ou falha de rede)." +
                     (relay?.let { " Último evento do repasse: ${it.substringAfter("  ")}" } ?: "")
