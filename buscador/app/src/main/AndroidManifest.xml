@@ -28,12 +28,7 @@
             </intent-filter>
         </activity>
 
-        <!-- configChanges: girar a tela NAO recria a tela do navegador (antes ela voltava ao inicio e perdia a busca) -->
-        <activity
-            android:name=".BrowserActivity"
-            android:exported="false"
-            android:label="Cast Leve - Navegador"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|layoutDirection|fontScale" />
+        <activity android:name=".BrowserActivity" android:exported="false" android:label="Cast Leve - Navegador" />
         <activity android:name=".RemoteActivity" android:exported="false" android:label="Controle da TV" />
 
         <service

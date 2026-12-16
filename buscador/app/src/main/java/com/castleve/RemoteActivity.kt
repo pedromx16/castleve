@@ -32,6 +32,9 @@ class RemoteActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var reasonTv: TextView
     private lateinit var logTv: TextView
+    private lateinit var volTv: TextView
+    private lateinit var volBar: SeekBar
+    private var volOk = true
 
     @Volatile private var running = false
     private var state = "?"
@@ -76,6 +79,22 @@ class RemoteActivity : Activity() {
         row2.addView(button("⏹ Parar") { stopAll() })
         row2.addView(button("Fechar") { finish() })
 
+        volTv = TextView(this).apply { textSize = 15f; text = "Volume da TV: ..."; setPadding(0, pad / 2, 0, 0) }
+        volBar = SeekBar(this).apply {
+            max = 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    if (fromUser) volTv.text = "Volume da TV: $p"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { setVol(sb.progress) }
+            })
+        }
+        val volRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        volRow.addView(button("− 5") { setVol(volBar.progress - 5) })
+        volRow.addView(button("Máximo (100)") { setVol(100) })
+        volRow.addView(button("+ 5") { setVol(volBar.progress + 5) })
+
         reasonTv = TextView(this).apply { textSize = 15f; setPadding(0, pad / 2, 0, pad / 2) }
         logTv = TextView(this).apply { textSize = 11f; setTextIsSelectable(true) }
 
@@ -84,6 +103,9 @@ class RemoteActivity : Activity() {
         root.addView(timeTv)
         root.addView(seekBar)
         root.addView(row)
+        root.addView(volTv)
+        root.addView(volBar)
+        root.addView(volRow)
         root.addView(row2)
         root.addView(reasonTv)
         root.addView(TextView(this).apply { text = "Últimos eventos:"; textSize = 12f })
@@ -98,6 +120,7 @@ class RemoteActivity : Activity() {
         if (tv == null) return
         running = true
         thread { poll() }
+        readVol()
     }
 
     override fun onPause() {
@@ -150,10 +173,8 @@ class RemoteActivity : Activity() {
     private fun explain(): String {
         val t = tv
         val lines = Bus.dump().lines()
-        // Só os últimos eventos: um erro do começo da sessão (ex.: "701" ao iniciar) não explica uma parada tardia.
-        val recent = lines.takeLast(14)
-        val relay = recent.lastOrNull {
-            it.contains("cortou") || it.contains("Repasse parou") || it.contains("Parou:") || it.contains("Erro") ||
+        val relay = lines.lastOrNull {
+            it.contains("cortou") || it.contains("Repasse parou") || it.contains("Erro") ||
                 it.contains("recusou") || it.contains("HTTP 4") || it.contains("HTTP 5")
         }
         return when {
@@ -163,8 +184,6 @@ class RemoteActivity : Activity() {
                 "Perda de conexão com a TV (${t?.ip}): não respondeu ${fails} vezes seguidas. Erro: $lastErr. " +
                     "A TV pode ter sido desligada, entrado em espera ou saído do Wi-Fi."
             dur > 0 && maxRel >= dur - 5 -> "O vídeo terminou (chegou a ${clock(maxRel)} de ${clock(dur)})."
-            recent.any { it.contains("O vídeo foi todo enviado") } ->
-                "O vídeo terminou: o celular enviou tudo e a TV tocou até o fim (${clock(maxRel)})."
             tstatus.equals("ERROR_OCCURRED", true) ->
                 "A TV informou um erro de reprodução (formato não suportado, arquivo ilegível ou falha de rede)." +
                     (relay?.let { " Último evento do repasse: ${it.substringAfter("  ")}" } ?: "")
@@ -199,6 +218,37 @@ class RemoteActivity : Activity() {
     private fun clock(sec: Int): String {
         val s = sec.coerceAtLeast(0)
         return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+    }
+
+    // ---------- volume (da própria TV, não do celular) ----------
+    private fun readVol() {
+        val t = tv ?: return
+        thread {
+            try {
+                val v = Dlna.getVolume(t)
+                ui.post { volBar.progress = v; volTv.text = "Volume da TV: $v" }
+            } catch (e: Exception) {
+                volOk = false
+                ui.post {
+                    volTv.text = "Volume: esta TV não aceitou o controle por DLNA (${e.message}). Use o controle remoto dela."
+                    volBar.isEnabled = false
+                }
+            }
+        }
+    }
+
+    private fun setVol(v: Int) {
+        val t = tv ?: return
+        val to = v.coerceIn(0, 100)
+        volBar.progress = to
+        volTv.text = "Volume da TV: $to"
+        thread {
+            try {
+                Dlna.setVolume(t, to)
+            } catch (e: Exception) {
+                ui.post { volTv.text = "A TV não aceitou mudar o volume: ${e.message}" }
+            }
+        }
     }
 
     // ---------- comandos ----------
