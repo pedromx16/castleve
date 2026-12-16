@@ -46,6 +46,8 @@ import kotlin.concurrent.thread
 object Bus {
     /** Ganho do som enviado (0.0 a 1.0), usado quando a TV não deixa mudar o volume por rede. */
     @Volatile var gain = 1.0f
+    /** Reforço do som enviado (1.0 a 3.0). Soma com o ganho acima; acima de ~2x pode distorcer. */
+    @Volatile var boost = 1.0f
     @Volatile var onSay: ((String) -> Unit)? = null
     fun say(msg: String) { log(msg); onSay?.invoke(msg) }
 
@@ -366,12 +368,12 @@ class MirrorService : Service() {
     }
 
     private fun applyGain(pcm: ByteArray, n: Int) {
-        val g = Bus.gain
-        if (g >= 0.999f) return
+        val g = Bus.gain * Bus.boost
+        if (g in 0.999f..1.001f) return
         var i = 0
         while (i + 1 < n) {
             val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
-            val o = (v * g).toInt()
+            val o = (v * g).toInt().coerceIn(-32768, 32767)
             pcm[i] = o.toByte()
             pcm[i + 1] = (o shr 8).toByte()
             i += 2

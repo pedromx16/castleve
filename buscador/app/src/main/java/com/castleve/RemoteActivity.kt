@@ -32,6 +32,8 @@ class RemoteActivity : Activity() {
     private lateinit var playBtn: Button
     private lateinit var reasonTv: TextView
     private lateinit var logTv: TextView
+    private lateinit var volLabel: TextView
+    private lateinit var volBar: SeekBar
 
     @Volatile private var running = false
     private var state = "?"
@@ -76,6 +78,21 @@ class RemoteActivity : Activity() {
         row2.addView(button("⏹ Parar") { stopAll() })
         row2.addView(button("Fechar") { finish() })
 
+        volLabel = TextView(this).apply { textSize = 16f; text = "Volume da TV: ..."; setPadding(0, pad / 2, 0, 0) }
+        volBar = SeekBar(this).apply {
+            max = 100
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    if (fromUser) volLabel.text = "Volume da TV: $p"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { setTvVolume(sb.progress) }
+            })
+        }
+        val rowVol = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowVol.addView(button("🔉 −10") { setTvVolume(volBar.progress - 10) })
+        rowVol.addView(button("🔊 +10") { setTvVolume(volBar.progress + 10) })
+
         reasonTv = TextView(this).apply { textSize = 15f; setPadding(0, pad / 2, 0, pad / 2) }
         logTv = TextView(this).apply { textSize = 11f; setTextIsSelectable(true) }
 
@@ -85,6 +102,9 @@ class RemoteActivity : Activity() {
         root.addView(seekBar)
         root.addView(row)
         root.addView(row2)
+        root.addView(volLabel)
+        root.addView(volBar)
+        root.addView(rowVol)
         root.addView(reasonTv)
         root.addView(TextView(this).apply { text = "Últimos eventos:"; textSize = 12f })
         root.addView(logTv)
@@ -98,6 +118,48 @@ class RemoteActivity : Activity() {
         if (tv == null) return
         running = true
         thread { poll() }
+        loadVolume()
+    }
+
+    // ---------- volume da TV ----------
+    /** Lê o volume da TV. Se a TV salva é antiga e não guardou o endereço do controle de volume, procura de novo. */
+    private fun loadVolume() {
+        thread {
+            var t = tv ?: return@thread
+            try {
+                if (t.rc.isEmpty()) {
+                    val found = Dlna.discover(this, t.ip).firstOrNull()
+                    if (found != null && found.rc.isNotEmpty()) {
+                        t = found
+                        tv = found
+                        prefs.edit().putString("tv", found.toJson()).apply()
+                    }
+                }
+                if (t.rc.isEmpty()) {
+                    ui.post { volLabel.text = "Esta TV não deixa mudar o volume por rede: use o controle remoto dela." }
+                    return@thread
+                }
+                val v = Dlna.getVolume(t)
+                ui.post { volBar.progress = v; volLabel.text = "Volume da TV: $v" }
+            } catch (e: Exception) {
+                ui.post { volLabel.text = "Não consegui ler o volume da TV (${e.message})." }
+            }
+        }
+    }
+
+    private fun setTvVolume(v: Int) {
+        val t = tv ?: return
+        val n = v.coerceIn(0, 100)
+        volBar.progress = n
+        volLabel.text = "Volume da TV: $n"
+        if (t.rc.isEmpty()) { loadVolume(); return }
+        thread {
+            try {
+                Dlna.setVolume(t, n)
+            } catch (e: Exception) {
+                ui.post { volLabel.text = "Volume da TV: a TV recusou (${e.message})" }
+            }
+        }
     }
 
     override fun onPause() {

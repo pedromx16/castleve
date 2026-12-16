@@ -38,6 +38,8 @@ class MainActivity : Activity() {
     private lateinit var lowBox: CheckBox
     private lateinit var volLabel: TextView
     private lateinit var volBar: SeekBar
+    private lateinit var boostLabel: TextView
+    private lateinit var boostBar: SeekBar
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,6 +80,20 @@ class MainActivity : Activity() {
         })
         root.addView(volLabel)
         root.addView(volBar)
+        boostLabel = TextView(this).apply { text = "Reforço do som: 100%" }
+        boostBar = SeekBar(this).apply {
+            max = 200 // 0 = 100% (normal) ... 200 = 300%
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    Bus.boost = 1f + p / 100f
+                    boostLabel.text = "Reforço do som: ${100 + p}%" + if (p > 100) " (pode distorcer)" else ""
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {}
+            })
+        }
+        root.addView(boostLabel)
+        root.addView(boostBar)
         root.addView(button("Espelhar tela na TV") { startMirror(false) })
         root.addView(button("Mandar só o áudio do celular para a TV") { startMirror(true) })
         root.addView(button("Parar espelhamento / áudio") {
