@@ -107,7 +107,7 @@ def build_cmd(sess):
             cmd += ["-b:v", "3M", "-maxrate", "4M", "-bufsize", "8M"]
         cmd += ["-profile:v", "high", "-level", "4.0", "-g", "50"]
     # Áudio sempre AAC estéreo: AC3, Opus e afins são os que mais deixam a TV muda.
-    cmd += ["-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000"]
+    cmd += ["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"]
     cmd += ["-f", "mpegts", "-muxdelay", "0", "pipe:1"]
     return cmd
 

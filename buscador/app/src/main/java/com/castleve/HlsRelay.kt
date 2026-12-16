@@ -24,6 +24,10 @@ class HlsRelay(
     private val out: OutputStream,
     private val alive: () -> Boolean,
     private val report: (String) -> Unit = {},
+    /** Continua depois deste pedaço (para a TV que reconecta não recomeçar o vídeo do zero). */
+    private val startAfter: Long = -1L,
+    /** Avisa o número do último pedaço entregue. */
+    private val onSeq: (Long) -> Unit = {},
 ) {
     private class Seg(val url: String, val seq: Long, val keyUrl: String?, val iv: ByteArray?)
 
@@ -33,8 +37,10 @@ class HlsRelay(
     fun run() {
         try {
             val mediaUrl = resolveMedia()
-            var last = -1L
+            var last = startAfter
             var sent = 0
+            var described = false
+            if (startAfter >= 0) report("Continuando o vídeo do pedaço ${startAfter + 1} (a TV reconectou).")
             while (alive()) {
                 val (body, base) = fetchFull(mediaUrl, 4 * 1024 * 1024)
                 val text = String(body)
@@ -42,6 +48,11 @@ class HlsRelay(
                     throw Exception("Este HLS usa pedaços fMP4 (.m4s); só dá para converter no PC.")
                 }
                 val segs = parseSegments(text, base)
+                if (!described) {
+                    described = true
+                    val enc = if (segs.first.any { it.keyUrl != null }) "criptografado (AES-128, eu descriptografo)" else "sem criptografia"
+                    report("HLS: ${segs.first.size} pedaços, ${if (segs.second) "vídeo completo" else "ao vivo"}, $enc.")
+                }
                 val fresh = segs.first.filter { it.seq > last }
                 if (fresh.isEmpty()) {
                     if (segs.second) break // ENDLIST e nada novo: acabou
@@ -56,9 +67,11 @@ class HlsRelay(
                         val s = fresh[i + 1]
                         next = pool.submit(Callable { download(s) })
                     }
+                    if (sent == 0) report("1º pedaço baixado (${data.size / 1024} KB): ${TsTools.describe(data)}.")
                     out.write(data)
                     out.flush()
                     last = fresh[i].seq
+                    onSeq(last)
                     sent++
                     if (sent % 3 == 0) report("Repassando HLS para a TV: $sent pedaços enviados")
                 }
@@ -101,6 +114,7 @@ class HlsRelay(
                 }
             }
             url = best ?: throw Exception("Lista HLS sem qualidades.")
+            report("HLS: lista principal lida; escolhi a melhor qualidade até 720p.")
         }
         return url
     }
@@ -161,9 +175,10 @@ class HlsRelay(
             c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
             data = c.doFinal(data)
         }
-        if (data.isNotEmpty() && data[0] != 0x47.toByte()) {
-            throw Exception("O pedaço não é MPEG-TS (provavelmente fMP4); só dá para converter no PC.")
-        }
+        // Alguns sites escondem o vídeo atrás de um falso cabeçalho (ex.: de imagem): corta o que sobra na frente.
+        val off = TsTools.alignedFrom(data)
+        if (off < 0) throw Exception("O pedaço do vídeo não é MPEG-TS: parece ${TsTools.looksLike(data)}.")
+        if (off > 0) data = data.copyOfRange(off, data.size)
         return data
     }
 
@@ -186,7 +201,9 @@ class HlsRelay(
             }
             if (code >= 400) {
                 c.disconnect()
-                throw Exception("O site respondeu HTTP $code")
+                val host = try { URL(u).host } catch (e: Exception) { "" }
+                val dica = if (code == 401 || code == 403) " (bloqueou o celular: falta Referer/cookie, ou o link expirou)" else ""
+                throw Exception("O site $host respondeu HTTP $code$dica")
             }
             try {
                 return Pair(readLimited(c.inputStream, max), u)
