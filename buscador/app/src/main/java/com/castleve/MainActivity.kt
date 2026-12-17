@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var volBar: SeekBar
     private lateinit var boostLabel: TextView
     private lateinit var boostBar: SeekBar
+    private lateinit var autoBox: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,17 +82,26 @@ class MainActivity : Activity() {
         root.addView(volLabel)
         root.addView(volBar)
         boostLabel = TextView(this).apply { text = "Reforço do som: 100%" }
+        Bus.loadBoost(this)
         boostBar = SeekBar(this).apply {
             max = 200 // 0 = 100% (normal) ... 200 = 300%
+            progress = ((Bus.boost - 1f) * 100).toInt().coerceIn(0, 200)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     Bus.boost = 1f + p / 100f
-                    boostLabel.text = "Reforço do som: ${100 + p}%" + if (p > 100) " (pode distorcer)" else ""
+                    boostLabel.text = "Reforço do som: ${100 + p}%" + if (p > 100) " (o limitador segura os picos)" else ""
                 }
                 override fun onStartTrackingTouch(sb: SeekBar) {}
-                override fun onStopTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { Bus.saveBoost(this@MainActivity, 1f + sb.progress / 100f) }
             })
         }
+        boostLabel.text = "Reforço do som: ${100 + boostBar.progress}%"
+        autoBox = CheckBox(this).apply {
+            text = "Nivelar o volume automaticamente"
+            isChecked = Bus.auto
+            setOnCheckedChangeListener { _, on -> Bus.saveAuto(this@MainActivity, on) }
+        }
+        root.addView(autoBox)
         root.addView(boostLabel)
         root.addView(boostBar)
         root.addView(button("Espelhar tela na TV") { startMirror(false) })

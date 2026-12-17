@@ -73,6 +73,7 @@ class RelayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Bus.loadBoost(this)
         if (intent == null || intent.action == "STOP") {
             startFg() // exigido pelo Android mesmo para parar logo em seguida
             stopAll()
@@ -255,7 +256,10 @@ class RelayService : Service() {
                 if (kind == "hls") {
                     // Se a TV reconectou no meio do vídeo, volta 1 pedaço (sobreposição pequena) e segue dali.
                     val from = if (hlsLast >= 0) hlsLast - 2 else -1L
-                    HlsRelay(url, headers, o, alive, say, startAfter = from, onSeq = { hlsLast = it }).run()
+                    HlsRelay(
+                        url, headers, o, alive, say, startAfter = from, onSeq = { hlsLast = it },
+                        audioBoost = { Bus.boost }, autoLevel = { Bus.auto }, boostCodec = { AacBoostCodec { Bus.auto } }
+                    ).run()
                 }
                 else Transcoder(url, headers, o, alive, say).run()
                 if (alive()) {

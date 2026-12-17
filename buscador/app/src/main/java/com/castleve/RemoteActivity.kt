@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -34,6 +35,9 @@ class RemoteActivity : Activity() {
     private lateinit var logTv: TextView
     private lateinit var volLabel: TextView
     private lateinit var volBar: SeekBar
+    private lateinit var boostLabel: TextView
+    private lateinit var boostBar: SeekBar
+    private lateinit var autoBox: CheckBox
 
     @Volatile private var running = false
     private var state = "?"
@@ -89,6 +93,30 @@ class RemoteActivity : Activity() {
                 override fun onStopTrackingTouch(sb: SeekBar) { setTvVolume(sb.progress) }
             })
         }
+        Bus.loadBoost(this)
+        boostLabel = TextView(this).apply { textSize = 16f; setPadding(0, pad / 2, 0, 0) }
+        boostBar = SeekBar(this).apply {
+            max = 200 // 0 = 100% (normal) ... 200 = 300%
+            progress = ((Bus.boost - 1f) * 100).toInt().coerceIn(0, 200)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    Bus.boost = 1f + p / 100f
+                    updateBoostLabel()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { Bus.saveBoost(this@RemoteActivity, 1f + sb.progress / 100f) }
+            })
+        }
+        autoBox = CheckBox(this).apply {
+            text = "Nivelar o volume automaticamente (voz sobe, explosão não estoura)"
+            isChecked = Bus.auto
+            setOnCheckedChangeListener { _, on -> Bus.saveAuto(this@RemoteActivity, on); updateBoostLabel() }
+        }
+        updateBoostLabel()
+        val boostHint = TextView(this).apply {
+            textSize = 12f
+            text = "Refaz o áudio do vídeo no celular (AAC, inclusive HE-AAC). Dica: ajuste ANTES de enviar o vídeo e vale desde o início; durante o vídeo só pega nos próximos pedaços (leva alguns segundos, às vezes mais, por causa da fila da TV)."
+        }
         val rowVol = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         rowVol.addView(button("🔉 −10") { setTvVolume(volBar.progress - 10) })
         rowVol.addView(button("🔊 +10") { setTvVolume(volBar.progress + 10) })
@@ -105,6 +133,10 @@ class RemoteActivity : Activity() {
         root.addView(volLabel)
         root.addView(volBar)
         root.addView(rowVol)
+        root.addView(autoBox)
+        root.addView(boostLabel)
+        root.addView(boostBar)
+        root.addView(boostHint)
         root.addView(reasonTv)
         root.addView(TextView(this).apply { text = "Últimos eventos:"; textSize = 12f })
         root.addView(logTv)
@@ -119,6 +151,12 @@ class RemoteActivity : Activity() {
         running = true
         thread { poll() }
         loadVolume()
+    }
+
+    private fun updateBoostLabel() {
+        val p = boostBar.progress
+        boostLabel.text = if (Bus.auto) "Força máxima do nivelador: ${100 + p}%"
+        else "Reforço do som do vídeo: ${100 + p}%" + if (p > 100) " (o limitador segura os picos)" else ""
     }
 
     // ---------- volume da TV ----------

@@ -20,6 +20,13 @@ App Android sem dependências externas, com duas funções:
    - **Enviar sem TV escolhida**: ao tocar num vídeo da lista, o app procura a TV, conecta e **envia em seguida**, tudo na mesma operação.
    - **HLS (.m3u8) pelo celular**: o app não converte, ele **repassa** os pedaços de vídeo à TV em um fluxo só. Agora manda o **Referer e o Origin do site do player** (os mesmos que o navegador usou, e não só os da aba), corta o falso cabeçalho que alguns sites põem na frente dos pedaços e, na janela do andamento, mostra o que achou: quantos pedaços, se tem criptografia, e os códecs (ex.: "vídeo H.264, áudio AAC"). Se falhar, diz o motivo (site bloqueou, link expirou, fMP4, HEVC).
    - **Vídeo longo não cai mais por um pedido estranho**: o repasse só atende pedidos de vídeo (GET/HEAD); qualquer outro (ex.: "AUTH") é recusado sem mexer no que está tocando. Se a TV reconectar no meio, o HLS **continua do pedaço onde estava** em vez de recomeçar do zero.
+   - **Som dos vídeos: reforço e nivelador** (Controle da TV; no espelhamento, na tela inicial):
+     - **Reforço** (100% a 300%): o celular refaz o áudio AAC do vídeo com mais ganho. Um **limitador suave** segura os picos, então não vira chiado/estouro.
+     - **Nivelar o volume automaticamente**: sobe sozinho o que está baixo (voz) até um nível confortável, deixa em paz o que já está alto e baixa na hora se vier uma explosão. A barra passa a ser a "força máxima" do nivelador.
+     - Áudio **5.1** é convertido para estéreo automaticamente (muita TV toca só os canais da frente e a voz, que fica no canal central, some). A janela do andamento mostra o áudio do vídeo (ex.: "áudio AAC (5.1, 48 kHz)").
+     - Funciona em: vídeos HLS (.m3u8) repassados, arquivos convertidos no celular e espelhamento. Aceita AAC-LC e HE-AAC. O vídeo e o relógio passam sem mexer; se algo falhar, o app volta a repassar o áudio original.
+     - Não funciona em: áudio AC-3/E-AC-3 (o Android não decodifica) e arquivos que a TV toca direto, sem passar pelo celular. Nesses, só o volume da TV.
+     - Ajuste **antes** de enviar o vídeo: vale desde o início. Durante o vídeo, vale só para os próximos pedaços (alguns segundos, às vezes mais por causa da fila da TV).
    - **Volume da TV**: o Controle da TV tem barra e botões 🔉 −10 / 🔊 +10, que mudam o volume da própria TV pela rede (a TV precisa aceitar). No espelhamento há também o **Reforço do som** (100% a 300%); acima de ~200% pode distorcer.
    - O "Por que parou" do controle só considera os últimos eventos (não um erro antigo do começo) e avisa quando o vídeo simplesmente terminou.
    - Links iguais com tokens diferentes (a mesma lista m3u8 pedida várias vezes) aparecem **uma vez só**, com o link mais novo.

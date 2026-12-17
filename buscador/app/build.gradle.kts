@@ -12,7 +12,7 @@ android {
         minSdk = 26
         targetSdk = 33
         versionCode = 1
-        versionName = "0.9-buscador"
+        versionName = "0.11-buscador"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

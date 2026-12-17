@@ -48,6 +48,25 @@ object Bus {
     @Volatile var gain = 1.0f
     /** Reforço do som enviado (1.0 a 3.0). Soma com o ganho acima; acima de ~2x pode distorcer. */
     @Volatile var boost = 1.0f
+
+    /** Nivelador automático: sobe sozinho o que está baixo e segura o que está alto. */
+    @Volatile var auto = false
+
+    fun loadBoost(ctx: android.content.Context) {
+        val p = ctx.getSharedPreferences("castleve_audio", android.content.Context.MODE_PRIVATE)
+        boost = p.getFloat("boost", 1f)
+        auto = p.getBoolean("auto", false)
+    }
+
+    fun saveAuto(ctx: android.content.Context, v: Boolean) {
+        auto = v
+        ctx.getSharedPreferences("castleve_audio", android.content.Context.MODE_PRIVATE).edit().putBoolean("auto", v).apply()
+    }
+
+    fun saveBoost(ctx: android.content.Context, v: Float) {
+        boost = v
+        ctx.getSharedPreferences("castleve_audio", android.content.Context.MODE_PRIVATE).edit().putFloat("boost", v).apply()
+    }
     @Volatile var onSay: ((String) -> Unit)? = null
     fun say(msg: String) { log(msg); onSay?.invoke(msg) }
 
@@ -367,17 +386,15 @@ class MirrorService : Service() {
         return 0
     }
 
+    private var mirrorLeveler: AudioLeveler? = null
+
     private fun applyGain(pcm: ByteArray, n: Int) {
-        val g = Bus.gain * Bus.boost
-        if (g in 0.999f..1.001f) return
-        var i = 0
-        while (i + 1 < n) {
-            val v = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
-            val o = (v * g).toInt().coerceIn(-32768, 32767)
-            pcm[i] = o.toByte()
-            pcm[i + 1] = (o shr 8).toByte()
-            i += 2
-        }
+        val vol = Bus.gain
+        val boost = Bus.boost
+        val auto = Bus.auto
+        if (!auto && vol in 0.999f..1.001f && boost in 0.999f..1.001f) return
+        val lv = mirrorLeveler ?: AudioLeveler(2, RATE).also { mirrorLeveler = it }
+        lv.process(pcm, n, if (auto) vol else vol * boost, auto, 4f * boost.coerceAtLeast(1f))
     }
 
     private fun audioLoop() {

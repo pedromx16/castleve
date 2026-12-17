@@ -28,6 +28,12 @@ class HlsRelay(
     private val startAfter: Long = -1L,
     /** Avisa o número do último pedaço entregue. */
     private val onSeq: (Long) -> Unit = {},
+    /** Reforço do som (1.0 = desligado). Lido a cada pedaço: dá para mudar durante o vídeo. */
+    private val audioBoost: () -> Float = { 1f },
+    /** Cria o codec que refaz o áudio. Sem ele, o áudio passa como veio. */
+    private val boostCodec: (() -> TsAudioBoost.Codec)? = null,
+    /** Nivelador automático ligado? */
+    private val autoLevel: () -> Boolean = { false },
 ) {
     private class Seg(val url: String, val seq: Long, val keyUrl: String?, val iv: ByteArray?)
 
@@ -35,11 +41,13 @@ class HlsRelay(
     private val pool = Executors.newSingleThreadExecutor { r -> Thread(r, "castleve-hls").apply { isDaemon = true } }
 
     fun run() {
+        var boost: TsAudioBoost? = null
         try {
             val mediaUrl = resolveMedia()
             var last = startAfter
             var sent = 0
             var described = false
+            var multichannel = false
             if (startAfter >= 0) report("Continuando o vídeo do pedaço ${startAfter + 1} (a TV reconectou).")
             while (alive()) {
                 val (body, base) = fetchFull(mediaUrl, 4 * 1024 * 1024)
@@ -67,8 +75,22 @@ class HlsRelay(
                         val s = fresh[i + 1]
                         next = pool.submit(Callable { download(s) })
                     }
-                    if (sent == 0) report("1º pedaço baixado (${data.size / 1024} KB): ${TsTools.describe(data)}.")
-                    out.write(data)
+                    if (sent == 0) {
+                        report("1º pedaço baixado (${data.size / 1024} KB): ${TsTools.describe(data)}.")
+                        val ai = TsTools.audioInfo(data)
+                        multichannel = ai != null && ai.type == 0x0F && (TsTools.adtsInfo(data, 0, ai.pid)?.channels ?: 2) > 2
+                    }
+                    var toSend = data
+                    if (boostCodec != null) {
+                        // Reforço pedido, ou áudio 5.1 (que muita TV toca baixinho): refaz o áudio em estéreo.
+                        if (audioBoost() > 1.05f || autoLevel() || multichannel) {
+                            val b = boost ?: TsAudioBoost(boostCodec, { audioBoost().coerceAtLeast(1f) }, report).also { boost = it }
+                            toSend = b.process(data)
+                        } else {
+                            boost?.pause()
+                        }
+                    }
+                    out.write(toSend)
                     out.flush()
                     last = fresh[i].seq
                     onSeq(last)
@@ -82,7 +104,12 @@ class HlsRelay(
                     if (n == 0) break
                 }
             }
+            boost?.let { b ->
+                val tail = b.finish()
+                if (tail.isNotEmpty() && alive()) { out.write(tail); out.flush() }
+            }
         } finally {
+            boost?.close()
             pool.shutdownNow()
         }
     }

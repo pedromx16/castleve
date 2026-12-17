@@ -243,7 +243,7 @@ class Transcoder(
                     b.limit(aOutInfo.offset + aOutInfo.size)
                     b.get(raw)
                     if (aStartUs < 0) aStartUs = aOutInfo.presentationTimeUs
-                    feedAudio(e, toStereo(raw))
+                    feedAudio(e, leveled(toStereo(raw)))
                 }
                 d.releaseOutputBuffer(oi, false)
                 if (eos) {
@@ -281,6 +281,19 @@ class Transcoder(
     }
 
     /** Qualquer quantidade de canais vira estéreo de 16 bits. */
+    private var lev: AudioLeveler? = null
+    private var levRate = 0
+
+    /** Reforço do som / nivelador automático (o mesmo do repasse HLS e do espelhamento). */
+    private fun leveled(pcm: ByteArray): ByteArray {
+        val boost = Bus.boost.coerceAtLeast(1f)
+        val auto = Bus.auto
+        if (boost <= 1.05f && !auto) return pcm
+        val l = lev?.takeIf { levRate == outRate } ?: AudioLeveler(2, outRate).also { lev = it; levRate = outRate }
+        l.process(pcm, pcm.size, if (auto) 1f else boost, auto, 4f * boost)
+        return pcm
+    }
+
     private fun toStereo(raw: ByteArray): ByteArray {
         if (outCh == 2) return raw
         val src = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
