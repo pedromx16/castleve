@@ -100,6 +100,7 @@ class RelayService : Service() {
         running = true
         everConnected = false
         finished = false
+        hlsLast = -1L // um vídeo novo começa do primeiro pedaço, não de onde o anterior parou
         thread {
             try {
                 begin()

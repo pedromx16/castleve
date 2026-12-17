@@ -188,6 +188,16 @@ object Dlna {
                     "<CurrentURIMetaData>${esc(didl(u, mime, op))}</CurrentURIMetaData>"
             )
         }
+        // 0) Uma sessão anterior que ficou presa (tocando, pausada ou "abrindo") faz a TV recusar tudo com 701.
+        //    Para antes e espera a TV ficar livre.
+        try {
+            val st = state(tv)
+            if (st != "STOPPED" && st != "NO_MEDIA_PRESENT") {
+                try { stop(tv) } catch (e: Exception) { }
+                waitState(tv, setOf("STOPPED", "NO_MEDIA_PRESENT"), 5000)
+            }
+        } catch (e: Exception) { /* sem resposta: o passo seguinte mostra o erro de conexão */ }
+        // 1) O endereço.
         try {
             retryConnect { setUri() }
         } catch (e: java.net.ConnectException) {
@@ -200,13 +210,40 @@ object Dlna {
             Thread.sleep(2000)
             setUri()
         }
-        // Igual ao app: Play logo depois do SetAVTransportURI.
-        try {
-            soap(tv, "Play", "$ID0<Speed>1</Speed>")
-        } catch (e: Exception) {
-            Thread.sleep(2000)
-            soap(tv, "Play", "$ID0<Speed>1</Speed>")
+        // 2) A TV leva alguns segundos "abrindo" o endereço (TRANSITIONING). Mandar tocar nessa hora dá erro 701.
+        //    Espera ficar pronta; se ela ficar nesse estado, segue assim mesmo.
+        waitState(tv, setOf("STOPPED", "PAUSED_PLAYBACK", "PLAYING"), 6000)
+        // 3) Tocar, insistindo com calma. Na 3ª falha, recomeça do zero (para e manda o endereço de novo).
+        var last: Exception? = null
+        for (n in 1..6) {
+            try {
+                soap(tv, "Play", "$ID0<Speed>1</Speed>")
+                return
+            } catch (e: Exception) {
+                last = e
+            }
+            val st = try { state(tv) } catch (x: Exception) { "?" }
+            if (st == "PLAYING") return // recusou, mas já estava tocando
+            if (n == 3) {
+                try { stop(tv) } catch (x: Exception) { }
+                Thread.sleep(1500)
+                try { setUri() } catch (x: Exception) { }
+                waitState(tv, setOf("STOPPED", "PAUSED_PLAYBACK", "PLAYING"), 4000)
+            }
+            Thread.sleep(1200L * n)
         }
+        throw last ?: Exception("A TV não começou a tocar")
+    }
+
+    /** Espera (até [ms]) a TV chegar a um dos estados [wanted]. Devolve o estado, ou null se o tempo acabou. */
+    private fun waitState(tv: Tv, wanted: Set<String>, ms: Long): String? {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            val st = try { state(tv) } catch (e: Exception) { "?" }
+            if (st in wanted) return st
+            Thread.sleep(400)
+        }
+        return null
     }
 
     /** A TV às vezes demora a atender logo depois de acordar: tenta de novo antes de desistir. */
