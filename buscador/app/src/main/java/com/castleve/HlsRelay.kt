@@ -81,9 +81,13 @@ class HlsRelay(
                         multichannel = ai != null && ai.type == 0x0F && (TsTools.adtsInfo(data, 0, ai.pid)?.channels ?: 2) > 2
                     }
                     var toSend = data
-                    if (boostCodec != null) {
+                    val wantBoost = audioBoost() > 1.05f || autoLevel() || multichannel
+                    if (boostCodec != null && sent == 0 && wantBoost) {
+                        // O 1º pedaço vai como veio: a TV começa na hora (ela derruba a conexão se demorar a receber dados).
+                        report("Reforço do som: o 1º pedaço vai sem reforço para a TV começar rápido; o reforço entra a partir do 2º.")
+                    } else if (boostCodec != null) {
                         // Reforço pedido, ou áudio 5.1 (que muita TV toca baixinho): refaz o áudio em estéreo.
-                        if (audioBoost() > 1.05f || autoLevel() || multichannel) {
+                        if (wantBoost) {
                             val b = boost ?: TsAudioBoost(boostCodec, { audioBoost().coerceAtLeast(1f) }, report).also { boost = it }
                             toSend = b.process(data)
                         } else {
@@ -214,7 +218,7 @@ class HlsRelay(
     private fun fetchFull(u0: String, max: Int): Pair<ByteArray, String> {
         var u = u0
         repeat(6) {
-            val c = URL(u).openConnection() as HttpURLConnection
+            val c = SafeNet.open(u, report)
             c.instanceFollowRedirects = false
             c.connectTimeout = 10000
             c.readTimeout = 20000

@@ -19,7 +19,7 @@ object Passthrough {
     ): HttpURLConnection {
         var u = url
         repeat(6) {
-            val x = URL(u).openConnection() as HttpURLConnection
+            val x = SafeNet.open(u)
             x.instanceFollowRedirects = false
             x.connectTimeout = connectMs
             x.readTimeout = readMs

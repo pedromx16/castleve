@@ -74,7 +74,14 @@ class AacBoostCodec(private val auto: () -> Boolean = { false }) : TsAudioBoost.
             drainDecoder(res, 2_000)
             if (++tries > 300) throw IllegalStateException("o decodificador de áudio travou")
         }
-        drainDecoder(res, 3_000)
+        drainDecoder(res, 0) // sem esperar: o que ficar pronto depois sai no próximo quadro ou no drain()
+        return res
+    }
+
+    override fun drain(): List<ByteArray> {
+        val res = ArrayList<ByteArray>()
+        drainDecoder(res, 20_000)
+        drainEncoder(res, 20_000)
         return res
     }
 
@@ -154,7 +161,7 @@ class AacBoostCodec(private val auto: () -> Boolean = { false }) : TsAudioBoost.
             encPtsUs += (n / 2 / outCh).toLong() * 1_000_000L / pcmRate
             off += n
         }
-        drainEncoder(res, 2_000)
+        drainEncoder(res, 0)
     }
 
     private fun drainEncoder(res: MutableList<ByteArray>, waitUs: Long) {

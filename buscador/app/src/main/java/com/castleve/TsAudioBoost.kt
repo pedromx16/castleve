@@ -14,6 +14,8 @@ class TsAudioBoost(private val newCodec: () -> Codec, private val gain: () -> Fl
         fun open(objectType: Int, freqIdx: Int, channelCfg: Int, gain: () -> Float)
         /** Entrega 1 quadro AAC (com cabeçalho ADTS) e devolve os quadros novos já prontos (com ADTS); pode vir vazio. */
         fun feed(adts: ByteArray): List<ByteArray>
+        /** Recolhe o que o codec já terminou (espera um pouco por quem está quase pronto). Chamado no fim de cada pedaço. */
+        fun drain(): List<ByteArray>
         /** Fim do vídeo: devolve o que ainda estava dentro do codec. */
         fun flush(): List<ByteArray>
         fun close()
@@ -31,17 +33,31 @@ class TsAudioBoost(private val newCodec: () -> Codec, private val gain: () -> Fl
     private var ptsBase = -1L
     private var inFrames = 0L
     private var srcRate = 48000 // taxa do ADTS de entrada (no HE-AAC é a metade da de saída)
+    private var slow = 0
     private var outFrames = 0L
 
     /** Devolve o pedaço com o áudio refeito (ou o mesmo pedaço, se algo não servir). */
     fun process(seg: ByteArray): ByteArray {
         if (disabled) return seg
-        return try {
+        val t0 = System.nanoTime()
+        val f0 = inFrames
+        val r = try {
             rewrite(seg) ?: seg
         } catch (e: Throwable) {
             off("falhou (${e.javaClass.simpleName}: ${e.message}); sigo sem reforço.")
-            seg
+            return seg
         }
+        // Refazer o som precisa ser mais rápido que tocá-lo. Se o celular não der conta (bateria fraca, economia
+        // de energia), a TV fica sem dados e derruba a conexão: então desliga e deixa o vídeo seguir normal.
+        val frames = inFrames - f0
+        if (frames > 0) {
+            val audioMs = frames * 1024L * 1000L / srcRate
+            val tookMs = (System.nanoTime() - t0) / 1_000_000L
+            if (tookMs > audioMs * 8 / 10) {
+                if (++slow >= 2) off("o celular não dá conta de refazer o som em tempo real (levou $tookMs ms para $audioMs ms de áudio); desliguei o reforço para o vídeo não travar.")
+            } else slow = 0
+        }
+        return r
     }
 
     /** Chamar quando o ganho voltou a 1: não perde o estado, só descarta o que sobrou de um quadro cortado. */
@@ -87,6 +103,7 @@ class TsAudioBoost(private val newCodec: () -> Codec, private val gain: () -> Fl
             i += 188
         }
         pes?.let { finishPes(it.toByteArray(), c, out) }
+        writeFrames(c.drain(), c.outRate, out) // o que o codec terminou enquanto isso
         return out.toByteArray()
     }
 

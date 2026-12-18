@@ -52,6 +52,7 @@ class RelayService : Service() {
     @Volatile private var finished = false
     /** Número do último pedaço HLS entregue: uma conexão nova continua dali, não do começo. */
     @Volatile private var hlsLast = -1L
+    private var dnsProxy: LocalProxy? = null
     @Volatile private var lastNote = ""
 
     private fun note(m: String) {
@@ -80,6 +81,18 @@ class RelayService : Service() {
             return START_NOT_STICKY
         }
         if (running) cleanup(stopTv = false) // um novo pedido substitui o anterior
+        // DNS escolhido nos Ajustes (vale mesmo se o app foi reaberto só pelo serviço) e proxy com DNS seguro de reserva.
+        getSharedPreferences("cast", MODE_PRIVATE).let {
+            DnsResolver.providerId = it.getString("dns", "system") ?: "system"
+            DnsResolver.custom = it.getString("dnsCustom", "") ?: ""
+        }
+        SafeNet.reset()
+        try {
+            val lp = dnsProxy ?: LocalProxy().also { dnsProxy = it }
+            SafeNet.proxy = java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", lp.start()))
+        } catch (e: Exception) {
+            SafeNet.proxy = null
+        }
         tv = Tv.fromJson(intent.getStringExtra("tv"))
         url = intent.getStringExtra("url") ?: ""
         kind = intent.getStringExtra("kind") ?: "transcode"
@@ -292,6 +305,7 @@ class RelayService : Service() {
     private fun cleanup(stopTv: Boolean) {
         val was = running
         running = false
+        // (o proxy de DNS fica ligado entre um vídeo e outro; é fechado em onDestroy)
         gen.incrementAndGet()
         try { server?.close() } catch (e: Exception) { }
         socks.forEach { try { it.close() } catch (e: Exception) { } }
@@ -309,6 +323,8 @@ class RelayService : Service() {
     }
 
     override fun onDestroy() {
+        try { dnsProxy?.stop() } catch (e: Exception) { }
+        SafeNet.proxy = null
         cleanup(stopTv = false)
         super.onDestroy()
     }

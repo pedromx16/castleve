@@ -47,7 +47,18 @@ object DnsResolver {
         val now = System.currentTimeMillis()
         cache[key]?.let { if (it.expires > now) return it.addrs }
 
-        if (usesSystem()) return InetAddress.getAllByName(host).toList()
+        if (usesSystem()) {
+            try {
+                return InetAddress.getAllByName(host).toList()
+            } catch (e: UnknownHostException) {
+                // O DNS da operadora não conhece (ou bloqueia) este endereço: tenta um DNS seguro de reserva.
+                // Não muda o que você escolheu nos Ajustes; só evita falhar à toa.
+            }
+            val r = viaDoh(key, "cloudflare") ?: viaDoh(key, "google") ?: throw UnknownHostException(host)
+            cache[key] = Entry(r.first, now + r.second.coerceIn(20, 600) * 1000L)
+            lastInfo = "DoH (reserva)"
+            return r.first
+        }
 
         var ttl = 60
         var found: List<InetAddress> = emptyList()
@@ -65,16 +76,25 @@ object DnsResolver {
         return found
     }
 
+    /** Pergunta a um provedor de DoH (A, depois AAAA), sem depender do provedor escolhido. */
+    private fun viaDoh(name: String, pid: String): Pair<List<InetAddress>, Int>? {
+        for (type in intArrayOf(1, 28)) {
+            val r = lookup(name, type, pid)
+            if (r != null && r.first.isNotEmpty()) return r
+        }
+        return null
+    }
+
     private fun isLiteral(h: String) =
         Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(h) || h.contains(':')
 
     // ---------- servidores ----------
-    private fun lookup(name: String, type: Int): Pair<List<InetAddress>, Int>? {
+    private fun lookup(name: String, type: Int, pid: String = providerId): Pair<List<InetAddress>, Int>? {
         val q = buildQuery(name, type)
-        val p = providers.firstOrNull { it.id == providerId }
+        val p = providers.firstOrNull { it.id == pid }
         val dohUrls = mutableListOf<Pair<String, String?>>() // url, host esperado no certificado
         val udpIps = mutableListOf<String>()
-        if (providerId == "custom") {
+        if (pid == "custom") {
             val c = custom.trim()
             if (c.startsWith("https://")) dohUrls.add(c to null)
             else c.split(',', ' ', ';').map { it.trim() }.filter { it.isNotEmpty() }.forEach { udpIps.add(it) }
